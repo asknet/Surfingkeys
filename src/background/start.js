@@ -1725,7 +1725,7 @@ function start(browser) {
         const session = message;
 
         const xhr = new XMLHttpRequest();
-        const url = `https://login.salesforce.com/services/oauth2/userinfo`;
+        const url = `https://${session.hostname}/services/oauth2/userinfo`;
 
         xhr.open("GET", url, true);
 

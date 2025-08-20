@@ -23,6 +23,7 @@ import {
     tabOpenLink,
     toggleQuote,
 } from './utils.js';
+import sforce from './sforce.js';
 
 function createAPI(clipboard, insert, normal, hints, visual, front, browser) {
 
@@ -822,6 +823,7 @@ function createAPI(clipboard, insert, normal, hints, visual, front, browser) {
             showBanner,
             showPopup,
         },
+        sforce
     };
 }
 

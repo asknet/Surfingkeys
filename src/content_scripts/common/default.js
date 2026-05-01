@@ -551,12 +551,22 @@ export default function(api, clipboard, insert, normal, hints, visual, front, br
         RUNTIME("duplicateTab", {active: false});
     });
     mapkey('yy', "#7Copy current page's URL", function() {
-        var url = window.location.href;
-        if (url.indexOf(chrome.runtime.getURL("/pages/pdf_viewer.html")) === 0) {
-            const filePos = window.location.search.indexOf("=") + 1;
-            url = window.location.search.substr(filePos);
+        if (RUNTIME.repeats > 1) {
+            const num = RUNTIME.repeats;
+            RUNTIME('getTabs', null, function (response) {
+                const start = response.tabs.findIndex((t) => t.active);
+                const range = response.tabs.slice(start, start + num);
+                clipboard.write(range.map(tab => tab.url).join('\n'));
+            });
+            RUNTIME.repeats = 1;
+        } else {
+            var url = window.location.href;
+            if (url.indexOf(chrome.runtime.getURL("/pages/pdf_viewer.html")) === 0) {
+                const filePos = window.location.search.indexOf("=") + 1;
+                url = window.location.search.substr(filePos);
+            }
+            clipboard.write(url);
         }
-        clipboard.write(url);
     });
     mapkey('yY', "#7Copy all tabs's url", function() {
         RUNTIME('getTabs', null, function (response) {
@@ -670,7 +680,8 @@ export default function(api, clipboard, insert, normal, hints, visual, front, br
         window.location.href = window.location.href.replace(/\#[^\#]*$/, '');
     });
     mapkey('gU', '#4Go to root of current URL hierarchy', function() {
-        window.location.href = window.location.origin;
+        window.location.href = window.location.href.replace(new RegExp('(://([^/]+/){'+RUNTIME.repeats+'}).*'), '$1');
+        RUNTIME.repeats = 1;
     });
     mapkey('gxt', '#3Close tab on left', function() {
         RUNTIME("closeTabLeft");
@@ -843,6 +854,9 @@ export default function(api, clipboard, insert, normal, hints, visual, front, br
         });
         mapkey('b', '#8Open a bookmark', function() {
             front.openOmnibar(({type: "Bookmarks"}));
+        });
+        mapkey(';x', '#3Close tabs by URL', function() {
+            front.openOmnibar({type: "CloseTabs"});
         });
         mapkey('ab', '#8Bookmark current page to selected folder', function() {
             var page = {

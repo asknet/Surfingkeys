@@ -553,7 +553,7 @@ function start(browser) {
         loadSettings('blocklist', function(data) {
             var origin = ".*";
             var senderOrigin = sender.origin || new URL(getSenderUrl(sender)).origin;
-            if (chrome.runtime.getURL("/").indexOf(senderOrigin) !== 0 && senderOrigin !== "null") {
+            if (chrome.runtime.getURL("/").toLowerCase().indexOf(senderOrigin.toLowerCase()) !== 0 && senderOrigin !== "null") {
                 origin = senderOrigin;
             }
             if (data.blocklist.hasOwnProperty(origin)) {
@@ -802,7 +802,7 @@ function start(browser) {
             chrome.tabs.query({}, function(tabs) {
                 const tabsInGroup = {};
                 tabs.forEach(function(tab) {
-                    if (tab.groupId && tab.groupId !== chrome.tabGroups.TAB_GROUP_ID_NONE) {
+                    if (tab.groupId && tab.groupId !== (chrome.tabGroups?.TAB_GROUP_ID_NONE ?? -1)) {
                         if (!tabsInGroup[tab.groupId]) {
                             tabsInGroup[tab.groupId] = [];
                         }
@@ -813,6 +813,7 @@ function start(browser) {
                             id: tab.id,
                             title: tab.title,
                             url: tab.url,
+                            favIconUrl: tab.favIconUrl,
                             active: tab.active,
                             index: tab.index
                         });
@@ -837,6 +838,9 @@ function start(browser) {
                 pinned: !tab.pinned
             });
         });
+    };
+    self.closeTabByIds = function(message, sender, sendResponse) {
+        chrome.tabs.remove(message.tabIds);
     };
     function focusTab(windowId, tabId) {
         chrome.windows.update(windowId, {

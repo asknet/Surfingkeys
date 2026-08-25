@@ -82,120 +82,57 @@ function _save(storage, data, cb) {
     }
 }
 
-var Gist = (function() {
-    var self = {};
-
-    function _initGist(token, magic_word, onGistReady) {
-        request("https://api.github.com/gists", function(res) {
-            var gists = JSON.parse(res);
-            var gist = "";
-            gists.forEach(function(g) {
-                if (g.hasOwnProperty('description') && g['description'] === magic_word && g.files.hasOwnProperty(magic_word)) {
-                    gist = g.id;
+function _registerLlmProviders(llmConf) {
+    if (!llmConf) {
+        return;
+    }
+    if (llmConf.ollama && llmConf.ollama.model) {
+        llmClients.ollama.model = llmConf.ollama.model;
+    }
+    if (llmConf.bedrock
+        && llmConf.bedrock.accessKeyId
+        && llmConf.bedrock.secretAccessKey
+        && llmConf.bedrock.model) {
+        llmClients.bedrock.init(llmConf.bedrock);
+    }
+    if (llmConf.custom) {
+        const reservedNames = ['bedrock', 'ollama', 'custom'];
+        for (const name in llmConf.custom) {
+            if (llmConf.custom.hasOwnProperty(name) && llmConf.custom[name].serviceUrl) {
+                if (reservedNames.indexOf(name) !== -1) {
+                    console.warn(`[Surfingkeys] "${name}" is a built-in LLM provider, skipped as a custom provider.`);
+                    continue;
                 }
-            });
-            if (gist === "") {
-                request("https://api.github.com/gists", function(res) {
-                    var ng = JSON.parse(res);
-                    onGistReady(ng.id);
-                }, {
-                    'Authorization': 'token ' + token
-                }, `{ "description": "${magic_word}", "public": false, "files": { "${magic_word}": { "content": "${magic_word}" } } }`);
-            } else {
-                onGistReady(gist);
+                llmClients.custom.register(name, llmConf.custom[name]);
+                llmClients[name] = llmClients.custom;
             }
-        }, {
-            'Authorization': 'token ' + token
-        });
-    }
-
-    var _token, _gist = "", _comments = [];
-    self.initGist = function(token, onGistReady) {
-        if (_token === token && _gist !== "") {
-            return _gist;
-        } else {
-            _token = token;
-            _initGist(_token, "cloudboard", function(gist) {
-                _gist = gist;
-                onGistReady && onGistReady(_gist);
-            });
         }
-    };
+    }
+}
 
-    function _newComment(text, cb) {
-        request(`https://api.github.com/gists/${_gist}/comments`, function(res) {
-            cb && cb(res);
-        }, {
-            'Authorization': 'token ' + _token
-        }, `{"body": "${encodeURIComponent(text)}"}`);
+function _persistLlmProviderConfig(llmConf) {
+    const persistable = { custom: llmConf.custom || {} };
+    if (llmConf.ollama && llmConf.ollama.model) {
+        persistable.ollama = { model: llmConf.ollama.model };
     }
-    function _readComment(cid, cb) {
-        request(`https://api.github.com/gists/${_gist}/comments/${cid}`, function(res) {
-            var comment = JSON.parse(res);
-            cb({status: 0, content: decodeURIComponent(comment.body)});
-        }, {
-            'Authorization': 'token ' + _token
-        });
+    if (llmConf.bedrock
+        && llmConf.bedrock.accessKeyId
+        && llmConf.bedrock.secretAccessKey
+        && llmConf.bedrock.model) {
+        // credentials live in the user's snippets (also stored in chrome.storage),
+        // so persist them too; the bedrock client cannot be re-initialised after a
+        // background restart without them.
+        persistable.bedrock = llmConf.bedrock;
     }
-    function _listComment(cb) {
-        request(`https://api.github.com/gists/${_gist}/comments`, function(res) {
-            _comments = JSON.parse(res).map(function(c) {
-                return c.id;
-            });
-            cb(_comments);
-        }, {
-            'Authorization': 'token ' + _token
-        });
+    // an empty or missing llm config means the snippets carried no providers,
+    // so leave whatever was stored alone.
+    if (llmConf.custom === undefined
+        && !(llmConf.ollama && llmConf.ollama.model)
+        && !persistable.bedrock) {
+        return;
     }
-    function _writeComment(cid, clip, cb) {
-        request(`https://api.github.com/gists/${_gist}/comments/${cid}`, function(res) {
-            cb && cb(res);
-        }, {
-            'Authorization': 'token ' + _token
-        }, `{"body": "${encodeURIComponent(clip)}"}`);
-    }
-    self.readComment = function(nr, cb) {
-        if (_gist === "") {
-            cb({status: 1, content: "Please call initGist first!"});
-        } else if (nr >= _comments.length) {
-            _listComment(function(cmts) {
-                if (nr < cmts.length) {
-                    _readComment(cmts[nr], cb);
-                } else {
-                    cb({status: 1, content: "Register not exists!"});
-                }
-            });
-        } else {
-            _readComment(_comments[nr], cb);
-        }
-    };
-    self.editComment = function(nr, clip, cb) {
-        if (_gist === "") {
-            cb({status: 1, content: "Please call initGist first!"});
-        } else if (nr >= _comments.length) {
-            _listComment(function(cmts) {
-                if (nr < cmts.length) {
-                    _writeComment(cmts[nr], clip, cb);
-                } else {
-                    var toCreate = nr - cmts.length + 1;
-                    function cbAfterCreated() {
-                        toCreate --;
-                        if (toCreate > 0) {
-                            _newComment(".", cbAfterCreated);
-                        } else if (toCreate === 0) {
-                            _newComment(clip, cb);
-                        }
-                    }
-                    cbAfterCreated();
-                }
-            });
-        } else {
-            _writeComment(_comments[nr], clip, cb);
-        }
-    };
-
-    return self;
-})();
+    chrome.storage.local.set({ _llmProviderConfig: persistable });
+}
 
 function start(browser) {
     var self = {};
@@ -210,7 +147,8 @@ function start(browser) {
     // data by tab id
     var tabActivated = {},
         tabMessages = {},
-        tabURLs = {};
+        tabURLs = {},
+        tabIconStatus = {};
 
     var newTabUrl = browser._setNewTabUrl();
 
@@ -289,12 +227,22 @@ function start(browser) {
         }, tmpSet);
     }
 
-    loadSettings(null, browser._applyProxySettings);
+    loadSettings(null, function(data) {
+        browser._applyProxySettings(data);
+        // Custom LLM providers are registered from snippets at page load, so
+        // they live only in this process's memory. Re-register them after a
+        // background restart so llmRequest keeps working until the next page
+        // reload re-runs the snippets.
+        chrome.storage.local.get({ _llmProviderConfig: {} }, function(stored) {
+            _registerLlmProviders(stored._llmProviderConfig);
+        });
+    });
 
     function removeTab(tabId) {
         delete tabActivated[tabId];
         delete tabMessages[tabId];
         delete tabURLs[tabId];
+        delete tabIconStatus[tabId];
         tabHistory = tabHistory.filter(function(e) {
             return e !== tabId;
         });
@@ -1182,13 +1130,17 @@ function start(browser) {
                     break;
             }
         }
-        chrome.tabs.create({
+        var createProperties = {
             url: url,
             active: message.tab.active,
             index: newTabPosition,
             pinned: message.tab.pinned,
             openerTabId: currentTab.id
-        }, function(tab) {
+        };
+        if (message.tab.cookieStoreId) {
+            createProperties.cookieStoreId = message.tab.cookieStoreId;
+        }
+        chrome.tabs.create(createProperties, function(tab) {
             if (message.scrollLeft || message.scrollTop) {
                 tabMessages[tab.id] = {
                     scrollLeft: message.scrollLeft,
@@ -1206,7 +1158,16 @@ function start(browser) {
                 message: "JavaScript URLs are not allowed in such operation."
             });
         } else {
-            if (message.tab.tabbed) {
+            if (message.tab.cookieStoreId) {
+                if (browser.name !== "Firefox") {
+                    delete message.tab.cookieStoreId;
+                } else if (sender.tab && sender.tab.cookieStoreId === message.tab.cookieStoreId) {
+                    delete message.tab.cookieStoreId;
+                }
+            }
+            if (message.tab.cookieStoreId) {
+                openUrlInNewTab(sender.tab, url, message);
+            } else if (message.tab.tabbed) {
                 if (sender.frameId !== 0 && chrome.runtime.getURL("pages/frontend.html") === sender.url
                     || !sender.tab) {
                     // if current call was made from Omnibar, the sender.tab may be stale,
@@ -1343,30 +1304,15 @@ function start(browser) {
                 }
             }
             const llmConf = conf.llm;
-            if (llmConf.ollama && llmConf.ollama.model) {
-                llmClients.ollama.model = llmConf.ollama.model;
-            }
-            if (llmConf.deepseek && llmConf.deepseek.apiKey) {
-                llmClients.deepseek.apiKey = llmConf.deepseek.apiKey;
-                llmClients.deepseek.model = llmConf.deepseek.model;
-                delete message.settings.llm.deepseek;
-            }
-            if (llmConf.gemini && llmConf.gemini.apiKey) {
-                llmClients.gemini.apiKey = llmConf.gemini.apiKey;
-                llmClients.gemini.model = llmConf.gemini.model;
-                delete message.settings.llm.gemini;
-            }
+            _registerLlmProviders(llmConf);
+            _persistLlmProviderConfig(llmConf);
             if (llmConf.bedrock
                 && llmConf.bedrock.accessKeyId
                 && llmConf.bedrock.secretAccessKey
                 && llmConf.bedrock.model) {
-                llmClients.bedrock.init(llmConf.bedrock);
                 delete message.settings.llm.bedrock;
             }
-            if (llmConf.custom && llmConf.custom.serviceUrl && llmConf.custom.apiKey && llmConf.custom.model) {
-                llmClients.custom.serviceUrl = llmConf.custom.serviceUrl;
-                llmClients.custom.apiKey = llmConf.custom.apiKey;
-                llmClients.custom.model = llmConf.custom.model;
+            if (llmConf.custom) {
                 delete message.settings.llm.custom;
             }
             return { error };
@@ -1423,6 +1369,12 @@ function start(browser) {
         }
     };
     self.setSurfingkeysIcon = function(message, sender, sendResponse) {
+        const tabId = sender.tab ? sender.tab.id : undefined;
+        // Only touch the icon API when the per-tab state actually changed;
+        // every page load reports the state again, most often the same one.
+        if (tabId !== undefined && tabIconStatus[tabId] === message.status) {
+            return;
+        }
         let icon = "icons/48.png";
         if (message.status === "disabled") {
             icon = "icons/48-x.png";
@@ -1432,8 +1384,11 @@ function start(browser) {
         const browserAction = isMV3 ? chrome.action : chrome.browserAction;
         browserAction.setIcon({
             path: icon,
-            tabId: (sender.tab ? sender.tab.id : undefined)
+            tabId: tabId
         });
+        if (tabId !== undefined) {
+            tabIconStatus[tabId] = message.status;
+        }
     };
     self.request = function(message, sender, sendResponse) {
         request(message.url, function(res) {
@@ -1794,15 +1749,20 @@ function start(browser) {
         });
     };
     self.getCaptureSize = function(message, sender, sendResponse) {
-        var img = document.createElement( "img" );
-        img.onload = function() {
-            _response(message, sendResponse, {
-                width: img.width,
-                height: img.height
-            });
-        };
         chrome.tabs.captureVisibleTab(null, {format: "png"}, function(dataUrl) {
-            img.src = dataUrl;
+            fetch(dataUrl)
+                .then(function(res) {
+                    return res.blob();
+                })
+                .then(function(blob) {
+                    return createImageBitmap(blob);
+                })
+                .then(function(img) {
+                    _response(message, sendResponse, {
+                        width: img.width,
+                        height: img.height
+                    });
+                });
         });
     };
     self.deleteHistoryOlderThan = function(message, sender, sendResponse) {
@@ -1833,24 +1793,6 @@ function start(browser) {
             _response(message, sendResponse, {
                 bookmarks: bookmarks
             });
-        });
-    };
-
-    self.initGist = function(message, sender, sendResponse) {
-        return Gist.initGist(message.token, function(gist) {
-            _response(message, sendResponse, {
-                gist: gist
-            });
-        });
-    };
-    self.readComment = function(message, sender, sendResponse) {
-        Gist.readComment(message.index, function(resp) {
-            _response(message, sendResponse, resp);
-        });
-    };
-    self.editComment = function(message, sender, sendResponse) {
-        Gist.editComment(message.index, message.content, function(resp) {
-            _response(message, sendResponse, {gistResp: resp});
         });
     };
 
@@ -1931,18 +1873,19 @@ function start(browser) {
             return str;
         }
     }
-    let clientInLLMRequest = {tabId: 0, frameId: 0};
-    const sendLLMessage = (tabId, frameId, message) => {
-        if (browser.name === "Safari") {
-            chrome.runtime.sendMessage(message);
+    let clientInLLMRequest = {tabId: 0, frameId: 0, origin: ""};
+    const sendLLMessage = (message) => {
+        if (browser.name === "Safari" && chrome.runtime.getURL("/").toLowerCase().indexOf(clientInLLMRequest.origin) === 0) {
+              chrome.runtime.sendMessage(message);
         } else {
-            sendTabMessage(tabId, frameId, message);
+            sendTabMessage(clientInLLMRequest.tabId, clientInLLMRequest.frameId, message);
         }
     };
 
     self.llmRequest = function (message, sender, sendResponse) {
         clientInLLMRequest.tabId = sender.tab.id;
         clientInLLMRequest.frameId = sender.frameId;
+        clientInLLMRequest.origin = sender.origin.toLowerCase();
 
         const decoder = new TextDecoder();
 
@@ -1956,33 +1899,37 @@ function start(browser) {
                             return c.type === "text" ? { type: "text", text: toUTF8(c.text) } : c;
                         });
                     }
-                    sendLLMessage(clientInLLMRequest.tabId, clientInLLMRequest.frameId, {
+                    sendLLMessage({
                         subject: 'llmResponse',
                         message,
                         done: true
                     });
                 },
                 onChunk: (chunk) => {
-                    sendLLMessage(clientInLLMRequest.tabId, clientInLLMRequest.frameId, {
+                    sendLLMessage({
                         subject: 'llmResponse',
                         chunk: toUTF8(chunk)
                     });
                 },
             });
         } else {
-            sendLLMessage(clientInLLMRequest.tabId, clientInLLMRequest.frameId, {
+            sendLLMessage({
                 subject: 'llmResponse',
-                chunk: `**Warning:** There is no LLM provider ${provider} implemented.`
+                chunk: `**Warning:** There is no LLM provider ${provider} implemented.`,
+                done: true
             });
         }
     };
     self.getAllLlmProviders = function (message, sender, sendResponse) {
         _response(message, sendResponse, {
-            providers: Object.keys(llmClients)
+            providers: Object.keys(llmClients).filter(p => p !== 'custom')
         });
     };
 
     self.getContainerName = browser._getContainerName(self, _response);
+    self.getContainers = browser._getContainers ? browser._getContainers(self, _response) : function(message, sender, sendResponse) {
+        _response(message, sendResponse, { containers: [] });
+    };
     chrome.runtime.setUninstallURL("http://brookhong.github.io/2018/01/30/why-did-you-uninstall-surfingkeys.html");
 
     self.connectNative = function (message, sender, sendResponse) {

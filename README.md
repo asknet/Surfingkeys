@@ -68,6 +68,7 @@ Surfingkeys does its best to make full use of the keyboard for web browsing, but
 * [Capture page](#capture-page)
 * [PDF viewer](#pdf-viewer)
 * [Edit your own settings](#edit-your-own-settings)
+* [Chat with LLM](#chat-with-llm)
 * [License](#license)
 
 ## Feature list
@@ -608,82 +609,17 @@ Some functionalities are also available when you're using the original PDF viewe
     }`;
 
 ## Chat with LLM
-There are several LLM providers integrated into Surfingkeys now. Use `A` to call out a chat popup and chat with your AI providers. In normal mode, `A` passes the current page text as the initial system prompt. The supported LLM providers are currently:
 
-* Ollama
-* Bedrock
-* Custom LLM provider (e.g.: SiliconFlow, OpenRouter, DeepSeek and Gemini; other OpenAI API compatible services should also work)
+Press `A` to open a chat popup and talk to an LLM about the page you are on. Ollama,
+Bedrock and any OpenAI-API-compatible service (SiliconFlow, OpenRouter, DeepSeek, Gemini, ...)
+are supported once you put your credentials in `settings.llm`. The chat can also read your
+tabs, history, bookmarks and other pages through browser tools, and every one of those calls
+is confirmed by you before it runs. `A` works in visual mode and from Regional Hints mode
+(`L` then `l`) to chat about just the text you picked, and `Ctrl-g` in insert mode corrects the
+grammar of the current input.
 
-To use the feature, you need to set up your credentials/API keys first, like this:
-
-    settings.defaultLLMProvider = "bedrock";
-    settings.llm = {
-        bedrock: {
-            accessKeyId: '********************',
-            secretAccessKey: '****************************************',
-            // model: 'anthropic.claude-3-5-sonnet-20241022-v2:0',
-            model: 'us.anthropic.claude-3-7-sonnet-20250219-v1:0',
-        },
-        ollama: {
-            model: 'qwen2.5-coder:32b',
-        },
-        custom: {
-            siliconflow: {
-                serviceUrl: 'https://api.siliconflow.cn/v1/chat/completions',
-                apiKey: '***********************************',
-                model: 'deepseek-ai/DeepSeek-V3.1',
-            },
-            openrouter: {
-                serviceUrl: 'https://openrouter.ai/api/v1/chat/completions',
-                apiKey: '***********************************',
-                model: 'meta-llama/llama-3.1-70b-instruct:free',
-            },
-            deepseek: {
-                serviceUrl: 'https://api.deepseek.com/chat/completions',
-                apiKey: '***********************************',
-                model: 'deepseek-chat',
-            },
-            gemini: {
-                serviceUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
-                apiKey: '***********************************',
-                model: 'gemini-2.0-flash',
-            },
-        }
-    };
-
-You can also use `A` in visual mode. Press `v` or `V` to enter visual mode, then `v` again to select the text you'd like to chat with AI about, then `A` to call out the LLM chat box. Now start chatting with AI about the selected text.
-
-Another solution to select the content to chat with AI about is Regional Hints mode. Press `L` to pick an element, then `l` to call out the LLM chat box.
-
-### Correct grammar of the input with LLM
-
-In insert mode, press `Ctrl-g` to send the text of the current input to the LLM. The input text is then replaced with the corrected version.
-
-### To use LLM chat with a specified system prompt
-
-For example, you can designate your AI to be a translator with the snippet below
-
-    api.mapkey('A', '#8Open llm chat', function() {
-        api.Front.openOmnibar({type: "LLMChat", extra: {
-            system: "You're a translator, whenever you got a message in Chinese, please just translate it into English, and if you got a message in English, please translate it to Chinese. You don't need to answer any question, just TRANSLATE."
-        }});
-    });
-
-### 403 Forbidden with Ollama
-
-To use Ollama with the Chrome extension, you need to run ollama with a modification on `OLLAMA_ORIGINS`:
-
-Under Windows
-
-    OLLAMA_ORIGINS=chrome-extension://* ollama serve
-
-Under Mac
-
-    launchctl setenv OLLAMA_ORIGINS chrome-extension://gfbliohnnapiefjpjlpjnehglfpaknnc
-
-Under Mac for both Chrome and Firefox
-
-    launchctl setenv OLLAMA_ORIGINS "chrome-extension://gfbliohnnapiefjpjlpjnehglfpaknnc,moz-extension://*"
+See [docs/LLM.md](docs/LLM.md) for provider setup, the full list of browser tools, how the
+confirmation prompts and permissions work, custom system prompts, and Ollama troubleshooting.
 
 ## API Documentation
 

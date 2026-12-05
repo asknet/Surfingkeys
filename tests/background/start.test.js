@@ -2909,6 +2909,10 @@ describe('start', () => {
 
         it('leaves an already up-to-date user script alone', () => {
             const {chrome, dispatch} = bootstrap();
+            expect(chrome.userScripts.register).toHaveBeenCalledWith([
+                expect.objectContaining({id: 'jsforceUserScript'}),
+            ]);
+            chrome.userScripts.register.mockClear();
             chrome.userScripts.getScripts = jest.fn((filter, cb) =>
                 cb([{id: 'settingsSnippets', js: [{code: snippetCode('unchanged')}]}]));
             dispatch({

@@ -1,4 +1,6 @@
 import {
+    NATIVE_HOST_NAME,
+    NATIVE_LOCAL_PATH,
     filterByTitleOrUrl,
 } from '../common/utils.js';
 import llmClients from './llm.js';
@@ -25,6 +27,111 @@ function request(url, onReady, headers, data, onException) {
     }).catch(exp => {
         onException && onException(exp);
     });
+}
+
+// Without a deadline, a host that stays alive but answers nothing leaves getSettings
+// unanswered and the page runs no user settings at all.
+const NATIVE_SETTINGS_TIMEOUT = 5000;
+
+// Callbacks waiting on the read that is currently running, or null when none is.
+let nativeSettingsWaiters = null;
+
+// The long-lived connection to neovim, when this browser has one. Module-level
+// because _save() reads the file too, from outside start()'s scope.
+let nativeHost = null;
+
+// Turns one native reply into onReady or onException. The nvim host wraps every
+// reply as {status, res, id}; the Safari app answers with the payload itself.
+function deliverNativeSettings(response, onReady, onException) {
+    const reply = (response && response.res) || response;
+    // status false means the host itself threw, so `res` is a STRING with no
+    // `.error`. Checked first, or a lua error the host already named is reported as
+    // an out-of-date server.lua.
+    if (response && response.status === false) {
+        onException(typeof reply === "string" && reply
+            ? reply
+            : "the native app failed to read the file");
+    } else if (!reply) {
+        onException("no response from the native app");
+    } else if (reply.error) {
+        onException(reply.error);
+    } else if (typeof reply.data === "string") {
+        onReady(reply.data);
+    } else {
+        onException("the native app did not return the file, please update it");
+    }
+}
+
+// Asks the native app for ~/.surfingkeys.js, which the extension cannot read itself:
+// Safari can fetch no file:// URL, and elsewhere the browser will not tell us where
+// the user's home directory is.
+//
+// Over the neovim connection when there is one, so one process serves the editor and
+// the read. sendNativeMessage is for Safari, whose host is its containing app; on
+// Chrome and Firefox it would start `nvim --headless` once per read.
+//
+// Concurrent callers share one read, since a full settings load happens once per
+// FRAME. Only OVERLAPPING reads are shared, so an edit to ~/.surfingkeys.js takes
+// effect on the next page load.
+//
+// onException gets the native side's own message: no host, no such file, an old
+// server.lua and no answer at all need different fixes.
+function readNativeSettings(onReady, onException) {
+    if (nativeSettingsWaiters) {
+        nativeSettingsWaiters.push({onReady, onException});
+        return;
+    }
+    const waiters = [{onReady, onException}];
+    nativeSettingsWaiters = waiters;
+
+    // Whichever of the deadline and the reply lands first ends the read for everyone:
+    // a reply arriving afterwards must not hand the page settings it has been told it
+    // is not getting. The waiter list is cleared before the callbacks run, so one that
+    // reads again from its own callback starts a fresh read.
+    //
+    // Giving up is told to the neovim connection too, which has no deadline of its own
+    // and would hold the request for the next read to trip over.
+    let settled = false;
+    const abandon = new AbortController();
+    const finish = function(method, arg) {
+        if (settled) {
+            return;
+        }
+        settled = true;
+        clearTimeout(timer);
+        abandon.abort();
+        nativeSettingsWaiters = null;
+        waiters.forEach(function(waiter) {
+            waiter[method](arg);
+        });
+    };
+    const timer = setTimeout(function() {
+        finish("onException", `the native app did not answer within ${NATIVE_SETTINGS_TIMEOUT / 1000} seconds`);
+    }, NATIVE_SETTINGS_TIMEOUT);
+    const onReply = (response) => deliverNativeSettings(response,
+        (data) => finish("onReady", data),
+        (reason) => finish("onException", reason));
+
+    if (nativeHost && nativeHost.request) {
+        // No fallback to a one-off process when this connection is unusable: the
+        // point of sending it here is that there is ONE neovim.
+        nativeHost.request({command: "Settings.read"}, {signal: abandon.signal}).then(onReply, function(error) {
+            finish("onException", error && error.message ? error.message : String(error));
+        });
+        return;
+    }
+
+    try {
+        chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, {command: "Settings.read"}, function(response) {
+            if (chrome.runtime.lastError) {
+                finish("onException", chrome.runtime.lastError.message);
+                return;
+            }
+            onReply(response);
+        });
+    } catch (e) {
+        finish("onException", e.toString());
+    }
 }
 
 function dictFromArray(arry, val) {
@@ -71,11 +178,21 @@ function _save(storage, data, cb) {
     } else {
         if (data.localPath) {
             delete data.snippets;
-            // try to fetch snippets from localPath and cache it in local storage.
-            request(data.localPath, function(resp) {
+            const cacheSnippets = function(resp) {
                 data.snippets = resp;
                 storage.set(data, cb);
-            });
+            };
+            // `data` carries no `snippets` key, so the copy already in storage stays:
+            // the settings being saved are unrelated to the file.
+            const saveWithoutSnippets = function() {
+                storage.set(data, cb);
+            };
+            // try to fetch snippets from localPath and cache it in local storage.
+            if (data.localPath === NATIVE_LOCAL_PATH) {
+                readNativeSettings(cacheSnippets, saveWithoutSnippets);
+            } else {
+                request(data.localPath, cacheSnippets, undefined, undefined, saveWithoutSnippets);
+            }
         } else {
             storage.set(data, cb);
         }
@@ -143,6 +260,10 @@ function _persistLlmProviderConfig(llmConf) {
 function start(browser) {
     var self = {};
 
+    // Claimed before the first settings load below, so even that read goes over the
+    // editor's connection.
+    nativeHost = browser.nvimServer || null;
+
     const isMV3 = chrome.runtime.getManifest().manifest_version === 3;
 
     var tabHistory = [],
@@ -155,6 +276,49 @@ function start(browser) {
         tabMessages = {},
         tabURLs = {},
         tabIconStatus = {};
+
+    /*
+     * Hand a Chrome MV3 user script the scope naming its document's DOM-event
+     * channels (see skEventName in runtime.js). The user script runs in that same
+     * document but in a JS world of its own, so it cannot see the scope the content
+     * script drew there, and page script cannot send an extension message at all --
+     * this is the one path the scope travels.
+     *
+     * Asked of the content script in the sender's own frame rather than served from a
+     * table here: this background is a service worker Chrome kills whenever it
+     * pleases, and nothing here can re-derive a scope it has forgotten, so a
+     * remembered one would leave the user script in an already-loaded frame unable to
+     * ever learn the name and its snippets quiet until the page was reloaded.
+     */
+    self.getChannelScope = function(message, sender, sendResponse) {
+        // terminal: asking again cannot conjure a frame the sender never named, and
+        // the caller would otherwise spend its whole retry budget on it.
+        if (!sender.tab || typeof sender.frameId !== "number") {
+            return { error: "no frame to ask", terminal: true };
+        }
+        // documentId when Chrome gives one: a frame reuses its frameId across
+        // navigations, so mid-navigation the frameId can name the document that
+        // replaced the sender's, whose scope names channels nobody listens on.
+        const target = sender.documentId
+            ? { documentId: sender.documentId }
+            : { frameId: sender.frameId };
+        try {
+            chrome.tabs.sendMessage(sender.tab.id, { subject: "getChannelScope" }, target, function(res) {
+                if (chrome.runtime.lastError) {
+                    // The document did not answer. Its content script registers this
+                    // handler at document_start, so a failure here is worth another
+                    // ask; the caller decides when to stop.
+                    _response(message, sendResponse, { error: chrome.runtime.lastError.message });
+                } else if (!res || typeof res.scope !== "string") {
+                    _response(message, sendResponse, { error: "the frame did not answer" });
+                } else {
+                    _response(message, sendResponse, { scope: res.scope });
+                }
+            });
+        } catch (e) {
+            return { error: e.message };
+        }
+    };
 
     var newTabUrl = browser._setNewTabUrl();
 
@@ -219,12 +383,14 @@ function start(browser) {
                 set.autoproxy_hosts = [set.autoproxy_hosts];
             }
             if (set.localPath) {
-                request(appendNonce(set.localPath), function(resp) {
+                readSnippets(set.localPath, function(resp) {
                     set.snippets = resp;
                     cb(set);
-                }, undefined, undefined, function (po) {
-                    // failed to read snippets from localPath
-                    set.error = "Failed to read snippets from " + set.localPath;
+                }, function (reason) {
+                    // The cached snippets stay in `set`, so the last copy read keeps
+                    // working while the banner says what went wrong.
+                    const from = set.localPath === NATIVE_LOCAL_PATH ? "~/.surfingkeys.js" : set.localPath;
+                    set.error = "Failed to read snippets from " + from + (reason ? ": " + reason : "");
                     cb(set);
                 });
             } else {
@@ -488,7 +654,10 @@ function start(browser) {
     if (isMV3) {
         chrome.runtime.onUserScriptMessage.addListener((m, s, r) => {
             m.fromUserScript = true;
-            handleMessage(m, s, r);
+            // Returned, so that an action answering later (getChannelScope asks the
+            // sender's frame, request waits on the network) still has an open
+            // channel to answer on.
+            return handleMessage(m, s, r);
         });
         chrome.runtime.onInstalled.addListener((e) => {
             chrome.userScripts.configureWorld({
@@ -607,13 +776,47 @@ function start(browser) {
         loadSettings(['blocklist', 'noPdfViewer', 'proxyMode', 'proxy'], function(data) {
             if (sender.tab) {
                 _response(message, sendResponse, {
-                    noPdfViewer: data.noPdfViewer,
+                    // Where chrome.mimeHandler exists Chrome routes PDFs to the
+                    // viewer itself, so a PDF a content script sees is one the user
+                    // turned the viewer off for: redirecting it would undo ;s.
+                    noPdfViewer: chrome.mimeHandler ? true : data.noPdfViewer,
                     proxyMode: data.proxyMode,
                     proxy: data.proxy,
                     state: _getState(data, new URL(getSenderUrl(sender)), message.blocklistPattern, message.lurkingPattern)
                 });
             }
         });
+    };
+    /*
+     * Whether PDFs open in pages/pdf_viewer.html. On Chrome 151+ that is Chrome's
+     * own per-type handler option, since Chrome does the routing and nothing else
+     * can be right about it; below that it is the noPdfViewer setting that
+     * content.js redirects by.
+     */
+    self.getPdfViewer = function(message, sender, sendResponse) {
+        if (chrome.mimeHandler) {
+            chrome.mimeHandler.getMimeHandlerOptions("application/pdf").then(
+                (options) => _response(message, sendResponse, {enabled: options.enabled !== false}),
+                (err) => _response(message, sendResponse, {error: err && err.message ? err.message : String(err)})
+            );
+        } else {
+            loadSettings('noPdfViewer', function(data) {
+                _response(message, sendResponse, {enabled: !data.noPdfViewer});
+            });
+        }
+    };
+    self.setPdfViewer = function(message, sender, sendResponse) {
+        const enabled = !!message.enabled;
+        if (chrome.mimeHandler) {
+            chrome.mimeHandler.setMimeHandlerOptions("application/pdf", {enabled}).then(
+                () => _response(message, sendResponse, {enabled}),
+                (err) => _response(message, sendResponse, {error: err && err.message ? err.message : String(err)})
+            );
+        } else {
+            _updateAndPostSettings({noPdfViewer: !enabled}, () => {
+                _response(message, sendResponse, {enabled});
+            });
+        }
     };
 
     self.addVIMark = function(message, sender, sendResponse) {
@@ -668,14 +871,27 @@ function start(browser) {
         return url;
     }
 
+    // Reads the snippets `localPath` points at, from the native app's file or from a
+    // URL. onException always gets a string, because it travels over sendMessage,
+    // which turns an Error into an empty object.
+    function readSnippets(localPath, onReady, onException) {
+        if (localPath === NATIVE_LOCAL_PATH) {
+            readNativeSettings(onReady, onException);
+        } else {
+            request(appendNonce(localPath), onReady, undefined, undefined, function(exp) {
+                onException(exp && exp.message ? exp.message : String(exp));
+            });
+        }
+    }
+
     function _loadSettingsFromUrl(url, cb) {
-        request(appendNonce(url), function(resp) {
+        readSnippets(url, function(resp) {
             _updateAndPostSettings({localPath: url, snippets: resp});
             registerUserScript(resp, () => {
                 cb({status: "Succeeded", snippets: resp});
             });
-        }, undefined, undefined, function (po) {
-            cb({status: "Failed"});
+        }, function (reason) {
+            cb({status: "Failed", error: reason});
         });
     };
 
@@ -1103,7 +1319,7 @@ function start(browser) {
     };
     self.openLast = function(message, sender, sendResponse) {
         if (browser.name === "Safari") {
-            chrome.runtime.sendNativeMessage("application.id", {command: "reopenLastTab"}, function(response) {
+            chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, {command: "reopenLastTab"}, function(response) {
                 _response(message, sendResponse, response);
             });
         } else {
@@ -1325,6 +1541,141 @@ function start(browser) {
         }
     };
     /*
+     * Open a URL in a new tab SPLIT with the sender's, so the two sit side by side.
+     *
+     * A split holds exactly two tabs, and what a request from a tab that is ALREADY
+     * half of one should do is left to the browser: the create goes through as it
+     * stands and whatever comes back -- another split, a refusal -- is what the user
+     * gets, rather than a rule enforced here that the browser is free to change.
+     *
+     * Which means every outcome has to be reported, and as a banner in the page the
+     * hint was pressed in: this action answers nothing, because nothing in the page
+     * waits on it, so an operation that quietly did nothing would be indistinguishable
+     * from a mapping that is not there.
+     *
+     * No `index` is sent. The two halves of a split are adjacent by definition, so
+     * where the new tab lands is the browser's to decide, unlike openLink's
+     * newTabPosition.
+     */
+    self.openSplitView = function(message, sender, sendResponse) {
+        // Without a tab there is neither anything to split with nor anywhere to say so.
+        if (!sender.tab) {
+            return;
+        }
+        const complain = (text) => sendTabMessage(sender.tab.id, 0, {
+            subject: "showBanner",
+            message: text
+        });
+        if (!isSplitViewAvailable()) {
+            complain("Split view is not supported by this browser.");
+            return;
+        }
+        const url = normalizeURL(message.url || "");
+        if (url.startsWith("javascript:")) {
+            complain("JavaScript URLs are not allowed in such operation.");
+            return;
+        }
+        try {
+            chrome.tabs.create({
+                url: url,
+                active: message.active,
+                openerTabId: sender.tab.id,
+                splitWithTabId: sender.tab.id
+            }, function() {
+                if (chrome.runtime.lastError) {
+                    complain(`Could not open a split view: ${chrome.runtime.lastError.message}`);
+                }
+            });
+        } catch (e) {
+            // A createProperties field the browser does not know THROWS rather than
+            // being ignored, so a browser with tabs.createSplit but no splitWithTabId
+            // arrives here instead of in the callback.
+            complain(`Could not open a split view: ${e.message}`);
+        }
+    };
+    /*
+     * Put an OPEN tab in a split view beside the sender's: Alt-Enter on a tab result
+     * in the omnibar.
+     *
+     * tabs.createSplit pairs two existing tabs, but only adjacent ones in the same
+     * window with the same pinned state and group, neither of them already split. So
+     * the tab is brought into that state first: out of its own split, pinned like the
+     * sender's, moved next to it and into its group. Whether the SENDER may be split
+     * again is the browser's to say, as in openSplitView, and every failure is a
+     * banner for the same reason.
+     */
+    self.splitWithTab = function(message, sender, sendResponse) {
+        if (!sender.tab) {
+            return;
+        }
+        const complain = (text) => sendTabMessage(sender.tab.id, 0, {
+            subject: "showBanner",
+            message: text
+        });
+        if (typeof message.tabId !== "number") {
+            return;
+        }
+        if (message.tabId === sender.tab.id) {
+            complain("This is already the current tab.");
+            return;
+        }
+        if (!isSplitViewAvailable()) {
+            complain("Split view is not supported by this browser.");
+            return;
+        }
+        splitWithExistingTab(sender.tab.id, message.tabId, !!message.active).catch((e) => {
+            complain(`Could not open a split view: ${e.message}`);
+        });
+    };
+    // A chrome.* call made through its callback, as a promise that rejects on lastError.
+    function chromeCall(fn) {
+        return new Promise((resolve, reject) => {
+            fn((result) => {
+                const err = chrome.runtime.lastError;
+                err ? reject(new Error(err.message)) : resolve(result);
+            });
+        });
+    }
+    async function splitWithExistingTab(baseId, tabId, active) {
+        const getTab = (id) => chromeCall((cb) => chrome.tabs.get(id, cb));
+        // -1 is both tabs.SPLIT_VIEW_ID_NONE and tabGroups.TAB_GROUP_ID_NONE.
+        const none = (id) => id === undefined || id === -1;
+        let base = await getTab(baseId);
+        let target = await getTab(tabId);
+        if (!none(target.splitViewId)) {
+            await chromeCall((cb) => chrome.tabs.unsplit(target.splitViewId, cb));
+        }
+        if (target.pinned !== base.pinned) {
+            await chromeCall((cb) => chrome.tabs.update(tabId, {pinned: base.pinned}, cb));
+        }
+        // Unsplitting and pinning can move tabs, so positions are read afresh.
+        base = await getTab(baseId);
+        target = await getTab(tabId);
+        const sameWindow = target.windowId === base.windowId;
+        if (!sameWindow || Math.abs(target.index - base.index) !== 1) {
+            // A moved tab ends up AT the index given, so one left of the sender's
+            // lands right of it at the sender's own index.
+            const leftOfBase = sameWindow && target.index < base.index;
+            await chromeCall((cb) => chrome.tabs.move(tabId, {
+                windowId: base.windowId,
+                index: leftOfBase ? base.index : base.index + 1
+            }, cb));
+            base = await getTab(baseId);
+            target = await getTab(tabId);
+        }
+        if (target.groupId !== base.groupId) {
+            if (none(base.groupId)) {
+                await chromeCall((cb) => chrome.tabs.ungroup(tabId, cb));
+            } else {
+                await chromeCall((cb) => chrome.tabs.group({groupId: base.groupId, tabIds: tabId}, cb));
+            }
+        }
+        await chromeCall((cb) => chrome.tabs.createSplit([baseId, tabId], cb));
+        if (active) {
+            await chromeCall((cb) => chrome.tabs.update(tabId, {active: true}, cb));
+        }
+    }
+    /*
      * Point ONE named tab at a URL, leaving the focus where it is.
      *
      * `openLink` navigates the tab the caller sits in, or opens a new one; only the
@@ -1404,7 +1755,8 @@ function start(browser) {
                         allFrames: true,
                         id: userScriptId,
                         matches: ['*://*/*', 'file:///*'],
-                        js: [{code}]
+                        js: [{code}],
+                        runAt: "document_start"
                     }], invokeCallback);
                 };
                 if (r.length > 0) {
@@ -1435,8 +1787,15 @@ function start(browser) {
 
     function onFullSettingsRequested(data, callback) {
         data.isMV3 = isMV3;
-        data.useNeovim = browser.nvimServer && browser.nvimServer.instance;
+        // `ready`, not `instance`: a pending connection may have no host behind it. A
+        // boolean, because a content script receives a promise as a truthy empty
+        // object.
+        data.useNeovim = !!(browser.nvimServer && browser.nvimServer.ready);
         data.isUserScriptsAvailable = isUserScriptsAvailable();
+        // Sent so a page can decide whether the split-view mapping exists at all,
+        // which only the background can answer: a content script cannot see
+        // chrome.tabs.
+        data.isSplitViewAvailable = isSplitViewAvailable();
         if (isMV3) {
             data.showAdvanced = data.isUserScriptsAvailable && data.showAdvanced;
         }
@@ -1474,6 +1833,17 @@ function start(browser) {
             return false;
         }
         return false;
+    }
+    /*
+     * Whether this browser can put two tabs side by side.
+     *
+     * Probed through `tabs.createSplit` even though openSplitView opens its tab with
+     * `tabs.create`'s `splitWithTabId`: the same browser feature carries both, and an
+     * optional createProperties field cannot be probed at all -- passing one the
+     * browser does not know is itself what throws.
+     */
+    function isSplitViewAvailable() {
+        return typeof chrome.tabs.createSplit === "function";
     }
     self.updateSettings = function(message, sender, sendResponse) {
         let error = "";
@@ -2101,12 +2471,34 @@ function start(browser) {
         return {requestHeaders: details.requestHeaders};
     }
 
+    // Safari writes through the native app, which sets the system pasteboard
+    // directly, rather than through navigator.clipboard.writeText here: that call
+    // runs in the background page, which by the time this message arrives has none
+    // of the user activation the original keypress had, and WebKit enforces that
+    // requirement strictly enough that the write fails unpredictably. Firefox's
+    // background page is not held to that, so it keeps the direct call.
+    //
+    // Native contract: {command: "Clipboard.write", text}, answered with {} on
+    // success or {error} on failure
     self.writeClipboard = function (message, sender, sendResponse) {
-        navigator.clipboard.writeText(message.text)
+        if (browser.name === "Safari") {
+            chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, {command: "Clipboard.write", text: message.text}, function(response) {
+                if (chrome.runtime.lastError) {
+                    _response(message, sendResponse, {error: chrome.runtime.lastError.message});
+                    return;
+                }
+                _response(message, sendResponse, response);
+            });
+        } else {
+            navigator.clipboard.writeText(message.text).then(
+                () => _response(message, sendResponse, {}),
+                (err) => _response(message, sendResponse, {error: err && err.message ? err.message : String(err)})
+            );
+        }
     };
     self.readClipboard = function (message, sender, sendResponse) {
         // only for Safari
-        chrome.runtime.sendNativeMessage("application.id", {command: "Clipboard.read"}, function(response) {
+        chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, {command: "Clipboard.read"}, function(response) {
             _response(message, sendResponse, response);
         });
     };

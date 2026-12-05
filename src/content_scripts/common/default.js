@@ -1,9 +1,10 @@
-import { RUNTIME, dispatchSKEvent, runtime } from './runtime.js';
+import { RUNTIME, dispatchSKEvent, runtime, skEventName } from './runtime.js';
 import KeyboardUtils from './keyboardUtils';
 import { selectionToMarkdown } from './pageMarkdown.js';
 import {
     actionWithSelectionPreserved,
     createElementWithContent,
+    flashPressedLink,
     getBrowserName,
     getCssSelectorsOfEditable,
     getLargeElements,
@@ -19,6 +20,17 @@ import {
     tabOpenLink,
     toggleQuote,
 } from './utils.js';
+
+/*
+ * The PDF the viewer page shows. Chrome 151+ hands it over as a stream, so the
+ * address is in the viewer (PDFViewerApplication.url, the stream's originalUrl)
+ * and nowhere in this page's own location; below that the redirect put it in
+ * ?file=, which is also what the viewer holds before its first load.
+ */
+function pdfViewerFileUrl() {
+    const app = window.PDFViewerApplication;
+    return (app && app.url) || new URLSearchParams(window.location.search).get("file") || window.location.href;
+}
 
 export default function(api, clipboard, insert, normal, hints, visual, front, browser) {
     const {
@@ -57,46 +69,60 @@ export default function(api, clipboard, insert, normal, hints, visual, front, br
         openVim(false);
     });
     const browserName = getBrowserName();
-    if (browserName === "Chrome") {
+    // Neovim is built for everything but Safari, so the mappings are gated the same
+    // way: offered without pages/neovim_lib.js they open an editor that never loads.
+    if (!browserName.startsWith("Safari")) {
         imapkey('<Ctrl-Alt-i>', '#15Open neovim for current input', function() {
             openVim(true);
         });
+        mapkey(';v', '#11Open neovim', function() {
+            tabOpenLink("/pages/neovim.html");
+        });
+    }
+    if (browserName === "Chrome") {
         mapkey(';s', 'Toggle PDF viewer from SurfingKeys', function() {
-            var pdfUrl = window.location.href;
-            if (pdfUrl.indexOf(chrome.runtime.getURL("/pages/pdf_viewer.html")) === 0) {
-                const filePos = window.location.search.indexOf("=") + 1;
-                pdfUrl = window.location.search.substr(filePos);
-                RUNTIME('updateSettings', {
-                    settings: {
-                        "noPdfViewer": 1
+            if (window.location.href.indexOf(chrome.runtime.getURL("/pages/pdf_viewer.html")) === 0) {
+                RUNTIME('setPdfViewer', {enabled: false}, (resp) => {
+                    if (resp.error) {
+                        showBanner("Could not turn the PDF viewer off: " + resp.error);
+                        return;
                     }
-                }, (resp) => {
-                    window.location.replace(pdfUrl);
+                    // Load the PDF itself in the tab: from a frame Chrome put the viewer
+                    // in, that has to be the top document, or the PDF renders inside it.
+                    const reopen = () => window.top.location.replace(pdfViewerFileUrl());
+                    // Only a viewer Chrome opened for a stream has one to hand back; one
+                    // opened with ?file= (a bookmark from before Chrome 151) does not,
+                    // even where chrome.mimeHandler exists.
+                    if (chrome.mimeHandler && !new URLSearchParams(window.location.search).has("file")) {
+                        // Chrome still holds the response the viewer read, so its
+                        // own viewer takes over without fetching the PDF again.
+                        Promise.resolve()
+                            .then(() => chrome.mimeHandler.abortAndFallbackToNativeHandler())
+                            .catch(reopen);
+                    } else {
+                        reopen();
+                    }
                 });
-            } else {
-                if (document.querySelector("EMBED") && document.querySelector("EMBED").getAttribute("type") === "application/pdf") {
-                    RUNTIME('updateSettings', {
-                        settings: {
-                            "noPdfViewer": 0
-                        }
-                    }, (resp) => {
-                        window.location.replace(pdfUrl);
-                    });
-                } else {
-                    RUNTIME('getSettings', {
-                        key: 'noPdfViewer'
-                    }, function(resp) {
-                        const info = resp.settings.noPdfViewer ? "PDF viewer enabled." : "PDF viewer disabled.";
-                        RUNTIME('updateSettings', {
-                            settings: {
-                                "noPdfViewer": !resp.settings.noPdfViewer
-                            }
-                        }, (r) => {
-                            showBanner(info);
-                        });
-                    });
-                }
+                return;
             }
+            // A PDF by its content type, however Chrome renders it: Chrome's viewer
+            // lives in a frame of its own, so the page's DOM holds no trace of it.
+            const onPdf = document.contentType === "application/pdf";
+            RUNTIME('getPdfViewer', null, (state) => {
+                if (state.error) {
+                    showBanner("Could not read the PDF viewer setting: " + state.error);
+                    return;
+                }
+                RUNTIME('setPdfViewer', {enabled: !state.enabled}, (resp) => {
+                    if (resp.error) {
+                        showBanner("Could not toggle the PDF viewer: " + resp.error);
+                    } else if (onPdf) {
+                        window.location.replace(window.location.href);
+                    } else {
+                        showBanner(resp.enabled ? "PDF viewer enabled." : "PDF viewer disabled.");
+                    }
+                });
+            });
         });
     }
 
@@ -223,7 +249,7 @@ export default function(api, clipboard, insert, normal, hints, visual, front, br
         }
     };
 
-    mapkey('<Space>t', '#8Translate selected text with LLM', function() {
+    mapkey(';lt', '#8Translate selected text with LLM', function() {
         hints.create(runtime.conf.textAnchorPat, function (element) {
             const text = element[1] === 0 ? element[0].data.trim() : element[2].trim();
             if (text) {
@@ -466,6 +492,27 @@ export default function(api, clipboard, insert, normal, hints, visual, front, br
         hints.create("", hints.dispatchMouseClick, {multipleHits: true});
     });
     map('C', 'gf');
+    /*
+     * Split view is new and not in every build, so whether `sf` is a mapping at all is
+     * answered by the background -- the only side that can see chrome.tabs -- and that
+     * answer arrives with the settings, after the rest of this keymap is already in
+     * place. Registered before the user's snippets run, so `unmap('sf')` still works.
+     */
+    document.addEventListener(skEventName("userSettingsLoaded"), (evt) => {
+        if (!evt.detail.settings.isSplitViewAvailable) {
+            return;
+        }
+        // '*[href]' rather than the clickables `f` hints: a split view is opened from a
+        // URL, so hinting only what has one means every hint shown can do the thing,
+        // instead of a hint on a script-driven button that can only fail.
+        mapkey('sf', '#1Open a link in a split view beside this tab', function() {
+            hints.create('*[href]', function(element) {
+                flashPressedLink(element, () => {
+                    RUNTIME('openSplitView', {url: element.href, active: true});
+                });
+            }, {statusLine: "Open a link in a split view"});
+        });
+    }, {once: true});
     mapkey('<Ctrl-h>', '#1Mouse over elements.', function() {
         hints.create("", (element, event) => {
             if (chrome.surfingkeys) {
@@ -666,8 +713,7 @@ export default function(api, clipboard, insert, normal, hints, visual, front, br
         } else {
             var url = window.location.href;
             if (url.indexOf(chrome.runtime.getURL("/pages/pdf_viewer.html")) === 0) {
-                const filePos = window.location.search.indexOf("=") + 1;
-                url = window.location.search.substr(filePos);
+                url = pdfViewerFileUrl();
             }
             clipboard.write(url);
         }
@@ -939,9 +985,6 @@ export default function(api, clipboard, insert, normal, hints, visual, front, br
         });
         mapkey(';i', '#12Open Chrome Inspect', function() {
             tabOpenLink("chrome://inspect/#devices");
-        });
-        mapkey(';v', '#11Open neovim', function() {
-            tabOpenLink("/pages/neovim.html");
         });
     }
 

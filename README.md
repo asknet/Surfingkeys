@@ -44,6 +44,7 @@ Surfingkeys does its best to make full use of the keyboard for web browsing, but
 | Tab Groups | Y | Y | N |
 | Proxy | Y | N | N |
 | Markdown preview |Y  | Y | N |
+| Load settings from a local file | needs native host | needs native host | macOS only |
 
 ### TABLE OF CONTENTS
 
@@ -68,6 +69,7 @@ Surfingkeys does its best to make full use of the keyboard for web browsing, but
 * [Capture page](#capture-page)
 * [PDF viewer](#pdf-viewer)
 * [Edit your own settings](#edit-your-own-settings)
+* [Load settings from a local file](#load-settings-from-a-local-file)
 * [Chat with LLM](#chat-with-llm)
 * [License](#license)
 
@@ -250,6 +252,7 @@ The omnibar provides various functions that need user input, for example,
 * `Enter` to open selected item and close omnibar.
 * `Ctrl-Enter` to open selected item, but keep omnibar open for more items to be opened.
 * `Shift-Enter` to open selected item in current tab and close omnibar. If you'd like to open in current tab by default, please use `go`.
+* `Alt-Enter` to open selected URL in a split view beside the current tab, like `sf` does for a link on the page. On an open tab, it moves that tab next to the current one and splits the two.
 * `Tab` to forward cycle through the candidates.
 * `Shift-Tab` to backward cycle through the candidates.
 * `Ctrl-.` to show results of next page
@@ -608,6 +611,24 @@ Some functionalities are also available when you're using the original PDF viewe
         }
     }`;
 
+## Load settings from a local file
+
+Set **Load settings from** to `<native>` on the settings page to keep your snippets in
+`~/.surfingkeys.js` instead of the settings box. The file is read on every page load, so
+you edit it with your own editor and reload the page to pick up the change.
+
+Safari on macOS reads the file through the Surfingkeys app. There is no home directory
+to read on iOS, so `<native>` reports that instead. Chrome and Firefox can not read a
+file in your home directory on their own and need the
+[native messaging host](src/nvim/server/Readme.md) installed.
+
+If the file can not be read, the last copy read successfully keeps working and the
+settings page says what went wrong.
+
+The same field also takes an `http`/`https` URL, or a path like
+`/home/you/.surfingkeys.js` if you have granted the extension **Allow access to file
+URLs**.
+
 ## Chat with LLM
 
 Press `A` to open a chat popup and talk to an LLM about the page you are on. Ollama,
@@ -616,11 +637,14 @@ are supported once you put your credentials in `settings.llm`. The chat can also
 tabs, history, bookmarks and other pages through browser tools, and every one of those calls
 is confirmed by you before it runs. `A` works in visual mode and from Regional Hints mode
 (`L` then `l`) to chat about just the text you picked, and `Ctrl-g` in insert mode corrects the
-grammar of the current input.
+grammar of the current input. `/agents` in the chat switches it to one of your own system
+prompts, defined in `settings.llmAgents`.
 
 See [docs/LLM.md](docs/LLM.md) for provider setup, the full list of browser tools, how the
-confirmation prompts and permissions work, custom system prompts, and Ollama troubleshooting.
+confirmation prompts and permissions work, agents with your own system prompt, and Ollama
+troubleshooting.
 
+See a short demo [here](https://youtu.be/bJo2P7QhIY0).
 ## API Documentation
 
 > The API documentation is currently a work in progress.

@@ -20,6 +20,13 @@ function modifyManifest(browser, mode, buffer) {
         manifest.permissions.push("contextualIdentities");
         manifest.permissions.push("<all_urls>");
         manifest.permissions.push("tabGroups");
+        if (mode === "development") {
+            manifest.browser_specific_settings = {
+                gecko: {
+                    id: "surfingkeys@github.com"
+                }
+            };
+        }
     } else if (browser === "safari") {
         manifest.incognito = "split";
         manifest.options_page = "pages/options.html";
@@ -66,6 +73,13 @@ function modifyManifest(browser, mode, buffer) {
         manifest.action = manifest.browser_action;
         delete manifest.browser_action;
         delete manifest.content_security_policy;
+        // Chrome 151+ opens PDFs in pages/pdf_viewer.html itself, under the PDF's
+        // own URL; older versions ignore the key and content.js redirects instead.
+        manifest.mime_types_handler = {
+            "application/pdf": {
+                "handler_url": "pages/pdf_viewer.html"
+            }
+        };
 
         if (mode === "development") {
             manifest.key = "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAneIRqYRqG/0RoYzpWoyeeO8KxxvWZvIabABbeQyHQ2PFOf81j/O5J28HGAEQJ56AptKMTcTeG2qZga9B2u9k98OmRcGp8BDco6fh1vD6/x0fWfehPeub5IcEcQmCd1lBuVa8AtUqV3C+He5rS4g8dB8g8GRlSPPSiDSVNMv+iwKAk7TbM3TKz6DyFO8eCtWXr6wJCcYeJA+Mub7o8DKIHKgv8XH8+GbJGjeeIUBU7mlGlyS7ivdsG1V6D2/Ldx0O1e6sRn7f9jiC4Xy1N+zgZ7BshYbnlbwedomg1d5kuo5m4rS+8BgTchPPkhkvEs62MI4e+fmQd0oGgs7PtMSrTwIDAQAb";
@@ -115,10 +129,19 @@ module.exports = (env, argv) => {
             }
         }
     ];
+    // The neovim editor needs its page, its renderer and neovim.html wherever the
+    // adapter passes an nvimServer -- which is Chrome and Firefox, but not Safari,
+    // whose native host is the app and runs no neovim.
     if (browser === "chrome") {
         pagesCopyOptions.ignore = [];
+    } else if (browser === "firefox") {
+        pagesCopyOptions.ignore = pagesCopyOptions.ignore.filter((p) => p !== '**/neovim.*');
+    }
+    if (browser === "chrome" || browser === "firefox") {
         entry['pages/neovim'] = './src/pages/neovim.js';
         moduleEntries['pages/neovim_lib'] = './src/nvim/renderer.ts';
+    }
+    if (browser === "chrome") {
         moduleEntries['api'] = './src/user_scripts/index.js';
         const chromeOnlyCopyPatterns = [
             { from: 'node_modules/pdfjs-dist/cmaps', to: 'pages/cmaps' },

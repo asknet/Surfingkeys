@@ -195,6 +195,24 @@ describe('bedrock streaming', () => {
         expect(content[1].type).toBe("thinking");
     });
 
+    it('keeps the thinking and signature that stream as deltas', async () => {
+        await run([
+            { type: "message_start", message: { role: "assistant" } },
+            { type: "content_block_start", content_block: { type: "thinking", thinking: "" } },
+            { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "Let me " } },
+            { type: "content_block_delta", delta: { type: "thinking_delta", thinking: "search." } },
+            { type: "content_block_delta", delta: { type: "signature_delta", signature: "sig" } },
+            { type: "content_block_stop" },
+            { type: "message_stop" },
+        ]);
+
+        expect(onComplete.mock.calls[0][0].content[0]).toEqual({
+            type: "thinking", thinking: "Let me search.", signature: "sig",
+        });
+        // thinking is kept for the next request, never shown
+        expect(chunkText()).not.toContain("search");
+    });
+
     it('releases the caller when the stream ends without message_stop', async () => {
         await run([
             { type: "message_start", message: { role: "assistant" } },
@@ -242,6 +260,32 @@ describe('bedrock streaming', () => {
         const body = JSON.parse(AwsClient.prototype.fetch.mock.calls[0][1].body);
         expect(body.tools).toEqual([{ name: 'read_page' }]);
         expect(body.tool_choice).toEqual({ type: 'none' });
+    });
+
+    it('drops empty thinking blocks a stored conversation still carries', async () => {
+        AwsClient.prototype.fetch = jest.fn(() => Promise.resolve(streamOf([eventFrame({ type: "message_stop" })])));
+        const signed = { type: "thinking", thinking: "", signature: "sig" };
+        llmClients.bedrock({
+            messages: [
+                { role: 'system', content: 'sys' },
+                { role: 'user', content: 'q1' },
+                // as a build that ignored thinking deltas stored it
+                { role: 'assistant', content: [{ type: "thinking", thinking: "" }, { type: "text", text: "a1" }] },
+                { role: 'user', content: 'q2' },
+                { role: 'assistant', content: [{ type: "thinking", thinking: "" }] },
+                { role: 'user', content: 'q3' },
+                { role: 'assistant', content: [signed, { type: "text", text: "a3" }] },
+                { role: 'user', content: 'q4' },
+            ],
+        }, opts);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+
+        const body = JSON.parse(AwsClient.prototype.fetch.mock.calls[0][1].body);
+        expect(body.messages[1].content).toEqual([{ type: "text", text: "a1" }]);
+        // a turn that was nothing but such a block is gone, not sent empty
+        expect(body.messages.map((m) => m.role)).toEqual(['user', 'assistant', 'user', 'user', 'assistant', 'user']);
+        // a signed block may be one whose text the model chose to omit: kept
+        expect(body.messages[4].content[0]).toEqual(signed);
     });
 
     /*
@@ -721,5 +765,97 @@ describe('cancelling a request', () => {
         expect(typeof abort).toBe('function');
         expect(() => abort()).not.toThrow();
         expect(onComplete).toHaveBeenCalledWith({});
+    });
+});
+
+/*
+ * A connection that neither resolves nor rejects -- what a fetch to a closed
+ * local port does on Safari, rather than the near-instant rejection Chrome
+ * gives it (see `hangingFetch` above, which DOES reject, on abort). Every
+ * provider needs its own bound on that wait: see `withConnectTimeout` in
+ * llm.js.
+ */
+describe('a connection that never settles', () => {
+    let onChunk;
+    let onComplete;
+    let opts;
+
+    // never resolves, never rejects, not even on abort -- there is nothing
+    // listening at the other end to send back so much as a refusal
+    const neverSettlingFetch = () => jest.fn(() => new Promise(() => {}));
+    const CONNECT_TIMEOUT_MS = 20000;
+
+    beforeEach(() => {
+        onChunk = jest.fn();
+        onComplete = jest.fn();
+        opts = { onChunk, onComplete };
+        jest.useFakeTimers();
+    });
+
+    afterEach(() => {
+        jest.useRealTimers();
+    });
+
+    it('fails ollama and releases the caller once the deadline passes', () => {
+        global.fetch = neverSettlingFetch();
+        llmClients.ollama({ messages: [] }, opts);
+
+        jest.advanceTimersByTime(CONNECT_TIMEOUT_MS - 1);
+        expect(onComplete).not.toHaveBeenCalled();
+
+        jest.advanceTimersByTime(1);
+        expect(global.fetch.mock.calls[0][1].signal.aborted).toBe(true);
+        expect(onChunk).toHaveBeenCalledWith(expect.stringContaining('Ollama'));
+        expect(onChunk).toHaveBeenCalledWith(expect.stringContaining('timed out'));
+        expect(onComplete).toHaveBeenCalledWith({});
+    });
+
+    it('fails bedrock and releases the caller once the deadline passes', () => {
+        // aws4fetch signs a Request, so the signal arrives on that instead of `init`
+        AwsClient.prototype.fetch = neverSettlingFetch();
+        llmClients.bedrock.init({ accessKeyId: 'AKIA', secretAccessKey: 'secret', model: 'claude' });
+        llmClients.bedrock({ messages: [{ role: 'system', content: 'sys' }] }, opts);
+
+        jest.advanceTimersByTime(CONNECT_TIMEOUT_MS);
+
+        const [url, init] = AwsClient.prototype.fetch.mock.calls[0];
+        expect((init.signal || url.signal).aborted).toBe(true);
+        expect(onChunk).toHaveBeenCalledWith(expect.stringContaining('Bedrock'));
+        expect(onComplete).toHaveBeenCalledWith({});
+    });
+
+    it('fails a custom openAI-compatible client, naming it in the message', () => {
+        llmClients.custom.register('deepseek', {
+            name: 'DeepSeek',
+            serviceUrl: 'https://api.deepseek.com/chat/completions',
+            apiKey: 'k',
+            model: 'deepseek-chat',
+        });
+        global.fetch = neverSettlingFetch();
+        llmClients.custom({ provider: 'deepseek', messages: [] }, opts);
+
+        jest.advanceTimersByTime(CONNECT_TIMEOUT_MS);
+
+        expect(global.fetch.mock.calls[0][1].signal.aborted).toBe(true);
+        expect(onChunk).toHaveBeenCalledWith(expect.stringContaining('DeepSeek'));
+        expect(onComplete).toHaveBeenCalledWith({});
+    });
+
+    it('never fires once the connection has already succeeded', async () => {
+        // connects fine; the stream itself just sits quiet after that, as one
+        // does between two tokens -- the connect timeout must not reach this far
+        global.fetch = jest.fn(() => Promise.resolve({
+            status: 200,
+            body: { getReader: () => ({ read: () => new Promise(() => {}) }) },
+        }));
+        llmClients.ollama({ messages: [] }, opts);
+
+        // let the already-resolved fetch promise's `.then` run and clear the timer
+        await Promise.resolve();
+        await Promise.resolve();
+
+        jest.advanceTimersByTime(CONNECT_TIMEOUT_MS);
+        expect(onChunk).not.toHaveBeenCalledWith(expect.stringContaining('timed out'));
+        expect(onComplete).not.toHaveBeenCalled();
     });
 });

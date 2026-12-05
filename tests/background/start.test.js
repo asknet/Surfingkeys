@@ -130,6 +130,44 @@ describe('_save', () => {
         _save(localStorage, {a: 1}, () => {});
         expect(set).toHaveBeenCalledWith({a: 1}, expect.any(Function));
     });
+
+    it('caches the snippets the native app reads for localPath <native>', async () => {
+        global.fetch = jest.fn();
+        global.chrome.runtime = {
+            sendNativeMessage: jest.fn((id, msg, cb) => cb({data: 'from the file'})),
+        };
+        const set = jest.fn().mockImplementation((data, cb) => cb && cb());
+        localStorage.set = set;
+        await new Promise((resolve) => {
+            _save(localStorage, {localPath: '<native>', snippets: 'stale'}, resolve);
+        });
+        expect(global.fetch).not.toHaveBeenCalled();
+        expect(set).toHaveBeenCalledWith({localPath: '<native>', snippets: 'from the file'}, expect.any(Function));
+    });
+
+    it('still saves the other settings when <native> cannot be read', async () => {
+        global.chrome.runtime = {
+            sendNativeMessage: jest.fn((id, msg, cb) => cb({error: 'No such file'})),
+        };
+        const set = jest.fn().mockImplementation((data, cb) => cb && cb());
+        localStorage.set = set;
+        await new Promise((resolve) => {
+            _save(localStorage, {localPath: '<native>', showAdvanced: true}, resolve);
+        });
+        // No `snippets` key, so the copy already in storage is left in place.
+        expect(set).toHaveBeenCalledWith({localPath: '<native>', showAdvanced: true}, expect.any(Function));
+    });
+
+    it('still saves the other settings when a localPath URL cannot be fetched', async () => {
+        mockFetchFailure(new Error('offline'));
+        const set = jest.fn().mockImplementation((data, cb) => cb && cb());
+        localStorage.set = set;
+        await new Promise((resolve) => {
+            _save(localStorage, {localPath: 'http://x', showAdvanced: true}, resolve);
+        });
+        // Same as <native>: the settings being saved are unrelated to the file.
+        expect(set).toHaveBeenCalledWith({localPath: 'http://x', showAdvanced: true}, expect.any(Function));
+    });
 });
 
 describe('start', () => {
@@ -141,11 +179,13 @@ describe('start', () => {
     ];
 
     // Boot start() against fake extension APIs and hand back everything a test
-    // needs to poke at it.
-    const bootstrap = ({chrome: chromeOpts, browser: browserOpts} = {}) => {
+    // needs to poke at it. `beforeStart` runs against the mock before start() is
+    // called, for the boot-time settings load.
+    const bootstrap = ({chrome: chromeOpts, browser: browserOpts, beforeStart} = {}) => {
         const chrome = createChromeMock({tabs: TABS.map((t) => ({...t})), ...chromeOpts});
         global.chrome = chrome;
         const browser = createBrowserStub(browserOpts);
+        beforeStart && beforeStart(chrome);
         const returned = start(browser);
         // Settings writes land in chrome.storage.local via _save(). Read the
         // accumulated store rather than the call arguments: _save() mutates the
@@ -856,7 +896,7 @@ describe('start', () => {
                 {action: 'loadSettingsFromUrl', needResponse: true, url: 'https://conf.example/sk.js'},
                 senderFor(12));
             await flushPromises();
-            expect(sendResponse).toHaveBeenCalledWith({status: 'Failed'});
+            expect(sendResponse).toHaveBeenCalledWith({status: 'Failed', error: 'offline'});
         });
 
         it('reports the error when boot-time snippets cannot be fetched', async () => {
@@ -866,6 +906,387 @@ describe('start', () => {
             expect(browser._applyProxySettings).toHaveBeenCalledWith(expect.objectContaining({
                 error: expect.stringContaining('Failed to read snippets'),
             }));
+        });
+
+        describe('localPath <native>', () => {
+            // Answers Settings.read with `reply`. This is the SAFARI shape of the read
+            // -- one message to the containing app; with a neovim connection it goes
+            // over that instead, see the block below.
+            //
+            // Every read must be settled: the waiter list and `nativeHost` are module
+            // state in start.js, so an unsettled read is joined by the next test's.
+            const mockNativeSettings = (chrome, reply) => {
+                chrome.runtime.sendNativeMessage = jest.fn((id, msg, cb) => {
+                    cb(msg.command === 'Settings.read' ? reply : {nativeReply: msg.command});
+                });
+                return chrome.runtime.sendNativeMessage;
+            };
+
+            it('reads the snippets from the native app instead of fetching', async () => {
+                const fetchMock = mockFetchText('from the network');
+                const {dispatch, stored, chrome} = bootstrap();
+                const native = mockNativeSettings(chrome, {data: 'api.map("a", "b");'});
+                const {sendResponse} = dispatch(
+                    {action: 'loadSettingsFromUrl', needResponse: true, url: '<native>'},
+                    senderFor(12));
+                await flushPromises();
+                expect(native).toHaveBeenCalledWith('surfingkeys',
+                    {command: 'Settings.read'}, expect.any(Function));
+                expect(fetchMock).not.toHaveBeenCalled();
+                expect(sendResponse).toHaveBeenCalledWith({
+                    status: 'Succeeded',
+                    snippets: 'api.map("a", "b");',
+                });
+                expect(stored()).toMatchObject({localPath: '<native>', snippets: 'api.map("a", "b");'});
+            });
+
+            it("passes the native app's own reason back when the file cannot be read", async () => {
+                const {dispatch, chrome} = bootstrap();
+                mockNativeSettings(chrome, {error: 'Could not read /Users/x/.surfingkeys.js'});
+                const {sendResponse} = dispatch(
+                    {action: 'loadSettingsFromUrl', needResponse: true, url: '<native>'},
+                    senderFor(12));
+                await flushPromises();
+                expect(sendResponse).toHaveBeenCalledWith({
+                    status: 'Failed',
+                    error: 'Could not read /Users/x/.surfingkeys.js',
+                });
+            });
+
+            it('reports a missing native app rather than hanging', async () => {
+                const {dispatch, chrome} = bootstrap();
+                chrome.runtime.sendNativeMessage = jest.fn((id, msg, cb) => {
+                    chrome.runtime.lastError = {message: 'native host not found'};
+                    cb(undefined);
+                    chrome.runtime.lastError = undefined;
+                });
+                const {sendResponse} = dispatch(
+                    {action: 'loadSettingsFromUrl', needResponse: true, url: '<native>'},
+                    senderFor(12));
+                await flushPromises();
+                expect(sendResponse).toHaveBeenCalledWith({
+                    status: 'Failed',
+                    error: 'native host not found',
+                });
+            });
+
+            it('reports a native messaging API that throws on the spot', async () => {
+                const {dispatch, chrome} = bootstrap();
+                // Firefox throws here when the extension has no nativeMessaging
+                // permission, before any callback exists to report it.
+                chrome.runtime.sendNativeMessage = jest.fn(() => {
+                    throw new Error('Missing host permission');
+                });
+                const {sendResponse} = dispatch(
+                    {action: 'loadSettingsFromUrl', needResponse: true, url: '<native>'},
+                    senderFor(12));
+                await flushPromises();
+                expect(sendResponse).toHaveBeenCalledWith({
+                    status: 'Failed',
+                    error: 'Error: Missing host permission',
+                });
+            });
+
+            // The nvim host in src/nvim/server wraps every reply as {status, res},
+            // where the Safari app answers with the payload itself.
+            it('unwraps the reply of the nvim native messaging host', async () => {
+                const {dispatch, stored, chrome} = bootstrap();
+                mockNativeSettings(chrome, {status: true, res: {data: 'from the lua host'}});
+                const {sendResponse} = dispatch(
+                    {action: 'loadSettingsFromUrl', needResponse: true, url: '<native>'},
+                    senderFor(12));
+                await flushPromises();
+                expect(sendResponse).toHaveBeenCalledWith({
+                    status: 'Succeeded',
+                    snippets: 'from the lua host',
+                });
+                expect(stored()).toMatchObject({snippets: 'from the lua host'});
+            });
+
+            it("reports the nvim host's own reason for a failed read", async () => {
+                const {dispatch, chrome} = bootstrap();
+                mockNativeSettings(chrome, {status: true, res: {error: 'No such file or directory'}});
+                const {sendResponse} = dispatch(
+                    {action: 'loadSettingsFromUrl', needResponse: true, url: '<native>'},
+                    senderFor(12));
+                await flushPromises();
+                expect(sendResponse).toHaveBeenCalledWith({
+                    status: 'Failed',
+                    error: 'No such file or directory',
+                });
+            });
+
+            it('tells the user to update a native host that ignores the command', async () => {
+                const {dispatch, chrome} = bootstrap();
+                // An older server.lua returns nil for a command it does not know,
+                // and the wrapper still reports status.
+                mockNativeSettings(chrome, {status: true});
+                const {sendResponse} = dispatch(
+                    {action: 'loadSettingsFromUrl', needResponse: true, url: '<native>'},
+                    senderFor(12));
+                await flushPromises();
+                expect(sendResponse).toHaveBeenCalledWith({
+                    status: 'Failed',
+                    error: expect.stringContaining('update it'),
+                });
+            });
+
+            it('loads the file at boot time', async () => {
+                const {browser} = bootstrap({
+                    browser: {settings: {localPath: '<native>'}},
+                    beforeStart: (chrome) => mockNativeSettings(chrome, {data: 'from the file'}),
+                });
+                await flushPromises();
+                expect(browser._applyProxySettings).toHaveBeenCalledWith(expect.objectContaining({
+                    snippets: 'from the file',
+                }));
+            });
+
+            it('keeps the cached snippets and names the file when the read fails at boot', async () => {
+                const {browser} = bootstrap({
+                    browser: {settings: {localPath: '<native>', snippets: 'last good copy'}},
+                    beforeStart: (chrome) => mockNativeSettings(chrome, {error: 'No such file'}),
+                });
+                await flushPromises();
+                expect(browser._applyProxySettings).toHaveBeenCalledWith(expect.objectContaining({
+                    snippets: 'last good copy',
+                    error: 'Failed to read snippets from ~/.surfingkeys.js: No such file',
+                }));
+            });
+
+            // Every frame of a page asks for full settings.
+            it('serves overlapping reads from one call to the native app', async () => {
+                const {dispatch, chrome} = bootstrap({browser: {settings: {localPath: '<native>'}}});
+                // Held so all three reads are in flight together.
+                let answer;
+                const native = jest.fn((id, msg, cb) => {
+                    answer = () => cb({data: 'read once'});
+                });
+                chrome.runtime.sendNativeMessage = native;
+                const responses = [12, 13, 21].map((tabId) => dispatch(
+                    {action: 'getSettings', needResponse: true}, senderFor(tabId)).sendResponse);
+                expect(native).toHaveBeenCalledTimes(1);
+                answer();
+                await flushPromises();
+                responses.forEach((sendResponse) => {
+                    expect(sendResponse.mock.calls[0][0].settings.snippets).toBe('read once');
+                });
+            });
+
+            it('reads the file again once the previous read has finished', async () => {
+                const {dispatch, chrome} = bootstrap({browser: {settings: {localPath: '<native>'}}});
+                const native = mockNativeSettings(chrome, {data: 'current contents'});
+                native.mockClear();
+                dispatch({action: 'getSettings', needResponse: true}, senderFor(12));
+                await flushPromises();
+                dispatch({action: 'getSettings', needResponse: true}, senderFor(13));
+                await flushPromises();
+                // Sharing a settled read would serve a copy taken before the edit.
+                expect(native).toHaveBeenCalledTimes(2);
+            });
+
+            it('gives up on a native app that never answers', async () => {
+                jest.useFakeTimers();
+                try {
+                    const {dispatch, chrome} = bootstrap();
+                    // Connects, accepts the command, replies nothing ever.
+                    chrome.runtime.sendNativeMessage = jest.fn(() => {});
+                    const {sendResponse} = dispatch(
+                        {action: 'loadSettingsFromUrl', needResponse: true, url: '<native>'},
+                        senderFor(12));
+                    jest.advanceTimersByTime(4999);
+                    expect(sendResponse).not.toHaveBeenCalled();
+                    jest.advanceTimersByTime(1);
+                    expect(sendResponse).toHaveBeenCalledWith({
+                        status: 'Failed',
+                        error: 'the native app did not answer within 5 seconds',
+                    });
+                } finally {
+                    jest.useRealTimers();
+                }
+            });
+
+            it('ignores a reply that arrives after the deadline', async () => {
+                jest.useFakeTimers();
+                try {
+                    const {dispatch, chrome} = bootstrap();
+                    let answer;
+                    chrome.runtime.sendNativeMessage = jest.fn((id, msg, cb) => {
+                        answer = () => cb({data: 'too late'});
+                    });
+                    const {sendResponse} = dispatch(
+                        {action: 'loadSettingsFromUrl', needResponse: true, url: '<native>'},
+                        senderFor(12));
+                    jest.advanceTimersByTime(5000);
+                    answer();
+                    // A second response would hand the page settings it has already
+                    // been told it is not getting.
+                    expect(sendResponse).toHaveBeenCalledTimes(1);
+                    expect(sendResponse.mock.calls[0][0].status).toBe('Failed');
+                } finally {
+                    jest.useRealTimers();
+                }
+            });
+
+            // The read rides the connection the editor already holds, so there is one
+            // neovim rather than one per read.
+            describe('over the neovim connection', () => {
+                const withConnection = (request) => ({
+                    settings: {localPath: '<native>'},
+                    nvimServer: {ready: true, instance: Promise.resolve({}), request},
+                });
+
+                it('sends the command on the existing connection, launching nothing', async () => {
+                    const request = jest.fn(() => Promise.resolve({status: true, res: {data: 'over the port'}}));
+                    const {dispatch, stored, chrome} = bootstrap({browser: withConnection(request)});
+                    const {sendResponse} = dispatch(
+                        {action: 'loadSettingsFromUrl', needResponse: true, url: '<native>'},
+                        senderFor(12));
+                    await flushPromises();
+                    expect(request).toHaveBeenCalledWith({command: 'Settings.read'},
+                        {signal: expect.anything()});
+                    // Every sendNativeMessage here would be another `nvim --headless`.
+                    expect(chrome.runtime.sendNativeMessage).not.toHaveBeenCalled();
+                    expect(sendResponse).toHaveBeenCalledWith({
+                        status: 'Succeeded',
+                        snippets: 'over the port',
+                    });
+                    expect(stored()).toMatchObject({snippets: 'over the port'});
+                });
+
+                it('uses the connection for the boot-time load too', async () => {
+                    const request = jest.fn(() => Promise.resolve({status: true, res: {data: 'from the file'}}));
+                    const {browser, chrome} = bootstrap({browser: withConnection(request)});
+                    await flushPromises();
+                    expect(browser._applyProxySettings).toHaveBeenCalledWith(expect.objectContaining({
+                        snippets: 'from the file',
+                    }));
+                    expect(chrome.runtime.sendNativeMessage).not.toHaveBeenCalled();
+                });
+
+                it('reports a connection that is not usable and keeps the cached copy', async () => {
+                    const request = jest.fn(() => Promise.reject(new Error('the connection to neovim is not open')));
+                    const {browser, chrome} = bootstrap({
+                        browser: {
+                            settings: {localPath: '<native>', snippets: 'last good copy'},
+                            nvimServer: {ready: false, request},
+                        },
+                    });
+                    await flushPromises();
+                    // Rather than quietly launching a one-off nvim, which puts back
+                    // the churn this connection exists to remove.
+                    expect(chrome.runtime.sendNativeMessage).not.toHaveBeenCalled();
+                    expect(browser._applyProxySettings).toHaveBeenCalledWith(expect.objectContaining({
+                        snippets: 'last good copy',
+                        error: 'Failed to read snippets from ~/.surfingkeys.js: '
+                            + 'the connection to neovim is not open',
+                    }));
+                });
+
+                it('still shares overlapping reads across frames', async () => {
+                    let answer;
+                    const request = jest.fn(() => new Promise((resolve) => {
+                        answer = () => resolve({status: true, res: {data: 'read once'}});
+                    }));
+                    const {dispatch} = bootstrap({browser: withConnection(request)});
+                    // Settle the boot-time read before holding one open, or the
+                    // frames below join THAT read and nothing is measured.
+                    await flushPromises();
+                    answer();
+                    await flushPromises();
+                    request.mockClear();
+                    const responses = [12, 13, 21].map((tabId) => dispatch(
+                        {action: 'getSettings', needResponse: true}, senderFor(tabId)).sendResponse);
+                    await flushPromises();
+                    expect(request).toHaveBeenCalledTimes(1);
+                    answer();
+                    await flushPromises();
+                    responses.forEach((sendResponse) => {
+                        expect(sendResponse.mock.calls[0][0].settings.snippets).toBe('read once');
+                    });
+                });
+
+                it('tells the user to update a server.lua that ignores the command', async () => {
+                    // An old server.lua answers an unknown command with no res.
+                    const request = jest.fn(() => Promise.resolve({status: true, id: 1}));
+                    const {dispatch} = bootstrap({browser: withConnection(request)});
+                    const {sendResponse} = dispatch(
+                        {action: 'loadSettingsFromUrl', needResponse: true, url: '<native>'},
+                        senderFor(12));
+                    await flushPromises();
+                    expect(sendResponse).toHaveBeenCalledWith({
+                        status: 'Failed',
+                        error: expect.stringContaining('update it'),
+                    });
+                });
+
+                it("passes through the host's reason for a failed read", async () => {
+                    const request = jest.fn(() => Promise.resolve(
+                        {status: true, res: {error: 'Could not read /Users/x/.surfingkeys.js'}, id: 1}));
+                    const {dispatch} = bootstrap({browser: withConnection(request)});
+                    const {sendResponse} = dispatch(
+                        {action: 'loadSettingsFromUrl', needResponse: true, url: '<native>'},
+                        senderFor(12));
+                    await flushPromises();
+                    expect(sendResponse).toHaveBeenCalledWith({
+                        status: 'Failed',
+                        error: 'Could not read /Users/x/.surfingkeys.js',
+                    });
+                });
+
+                // A host that THREW puts its message where the payload goes, so `res`
+                // is a string -- not an out-of-date server.lua.
+                it('passes through a lua error from the host', async () => {
+                    const request = jest.fn(() => Promise.resolve(
+                        {status: false, res: 'Vim:E5108: Error executing lua', id: 1}));
+                    const {dispatch} = bootstrap({browser: withConnection(request)});
+                    const {sendResponse} = dispatch(
+                        {action: 'loadSettingsFromUrl', needResponse: true, url: '<native>'},
+                        senderFor(12));
+                    await flushPromises();
+                    expect(sendResponse).toHaveBeenCalledWith({
+                        status: 'Failed',
+                        error: 'Vim:E5108: Error executing lua',
+                    });
+                });
+
+                it('reports a failure the host did not explain', async () => {
+                    const request = jest.fn(() => Promise.resolve({status: false, id: 1}));
+                    const {dispatch} = bootstrap({browser: withConnection(request)});
+                    const {sendResponse} = dispatch(
+                        {action: 'loadSettingsFromUrl', needResponse: true, url: '<native>'},
+                        senderFor(12));
+                    await flushPromises();
+                    expect(sendResponse).toHaveBeenCalledWith({
+                        status: 'Failed',
+                        error: 'the native app failed to read the file',
+                    });
+                });
+
+                // The connection has no deadline of its own, so a request left waiting
+                // is there for the next read to trip over.
+                it('tells the connection when it has given up waiting', async () => {
+                    jest.useFakeTimers();
+                    try {
+                        let abandoned = null;
+                        const request = jest.fn((message, {signal}) => new Promise(() => {
+                            signal.addEventListener('abort', () => { abandoned = true; });
+                        }));
+                        const {dispatch} = bootstrap({browser: withConnection(request)});
+                        const {sendResponse} = dispatch(
+                            {action: 'loadSettingsFromUrl', needResponse: true, url: '<native>'},
+                            senderFor(12));
+                        jest.advanceTimersByTime(5000);
+                        expect(sendResponse).toHaveBeenCalledWith({
+                            status: 'Failed',
+                            error: 'the native app did not answer within 5 seconds',
+                        });
+                        expect(abandoned).toBe(true);
+                    } finally {
+                        jest.useRealTimers();
+                    }
+                });
+            });
         });
     });
 
@@ -1272,7 +1693,7 @@ describe('start', () => {
             const {chrome, dispatch} = bootstrap({browser: {name: 'Safari'}});
             const {sendResponse} = dispatch({action: 'openLast', needResponse: true}, senderFor(12));
             expect(chrome.runtime.sendNativeMessage).toHaveBeenCalledWith(
-                'application.id', {command: 'reopenLastTab'}, expect.any(Function));
+                'surfingkeys', {command: 'reopenLastTab'}, expect.any(Function));
             expect(sendResponse).toHaveBeenCalledWith({nativeReply: 'reopenLastTab'});
         });
 
@@ -1466,6 +1887,220 @@ describe('start', () => {
             dispatch({action: 'viewSource', tab: {tabbed: true}}, senderFor(12));
             expect(chrome.tabs.create).toHaveBeenCalledWith(
                 expect.objectContaining({url: 'view-source:https://b.example/'}), expect.any(Function));
+        });
+
+        /*
+         * Opening a link BESIDE the page it was hinted in. A split holds exactly two
+         * tabs, and every outcome has to reach the user as a banner: nothing in the
+         * page waits on this action, so doing nothing quietly is indistinguishable
+         * from a mapping that is not there.
+         */
+        describe('split view', () => {
+            // The browser feature behind both tabs.createSplit and create's
+            // splitWithTabId. Absent from the mock, so a plain bootstrap() is a
+            // browser without split view.
+            const withSplitView = (opts = {}) => bootstrap({
+                ...opts,
+                beforeStart: (chrome) => {
+                    chrome.tabs.createSplit = jest.fn((tabIds, cb) => cb && cb(5));
+                },
+            });
+
+            const bannered = (chrome) => chrome.tabs.sendMessage.mock.calls
+                .filter((c) => c[1] && c[1].subject === 'showBanner')
+                .map((c) => c[1].message);
+
+            it('opens the url split with the sender, focusing the new half', () => {
+                const {chrome, dispatch} = withSplitView();
+                dispatch({action: 'openSplitView', url: 'https://dest/', active: true}, senderFor(12));
+                expect(chrome.tabs.create).toHaveBeenCalledWith({
+                    url: 'https://dest/',
+                    active: true,
+                    openerTabId: 12,
+                    splitWithTabId: 12,
+                }, expect.any(Function));
+            });
+
+            it('leaves where the tab lands to the browser', () => {
+                const {chrome, dispatch} = withSplitView();
+                dispatch({action: 'updateSettings', scope: 'snippets', settings: {newTabPosition: 'first'}}, {});
+                dispatch({action: 'openSplitView', url: 'https://dest/', active: true}, senderFor(12));
+                // The halves of a split are adjacent by definition, so newTabPosition
+                // has nothing to say about it.
+                expect(chrome.tabs.create.mock.calls[0][0].index).toBeUndefined();
+            });
+
+            it('prefixes a bare host with http:// like any other opened link', () => {
+                const {chrome, dispatch} = withSplitView();
+                dispatch({action: 'openSplitView', url: 'example.com'}, senderFor(12));
+                expect(chrome.tabs.create.mock.calls[0][0].url).toBe('http://example.com');
+            });
+
+            it('refuses a javascript: url and warns the page', () => {
+                const {chrome, dispatch} = withSplitView();
+                dispatch({action: 'openSplitView', url: 'javascript:alert(1)'}, senderFor(12));
+                expect(chrome.tabs.create).not.toHaveBeenCalled();
+                expect(bannered(chrome)).toEqual([expect.stringContaining('JavaScript URLs')]);
+            });
+
+            it('says so on a browser that cannot split tabs', () => {
+                const {chrome, dispatch} = bootstrap();
+                dispatch({action: 'openSplitView', url: 'https://dest/'}, senderFor(12));
+                expect(chrome.tabs.create).not.toHaveBeenCalled();
+                expect(bannered(chrome)).toEqual([expect.stringContaining('not supported')]);
+            });
+
+            it('reports a refusal from the browser rather than swallowing it', () => {
+                // What a tab that is already half of a split may come back with: the
+                // rule is the browser's, so the answer is passed on as it stands.
+                const {chrome, dispatch} = withSplitView();
+                chrome.tabs.create.mockImplementation((props, cb) => {
+                    chrome.runtime.lastError = {message: 'Tab is already in a split view.'};
+                    cb();
+                    delete chrome.runtime.lastError;
+                });
+                dispatch({action: 'openSplitView', url: 'https://dest/'}, senderFor(12));
+                expect(bannered(chrome)).toEqual([expect.stringContaining('already in a split view')]);
+            });
+
+            it('reports a createProperties field the browser rejects outright', () => {
+                // An unknown createProperties key throws instead of being ignored, so
+                // splitWithTabId can fail without ever reaching the callback.
+                const {chrome, dispatch} = withSplitView();
+                chrome.tabs.create.mockImplementation(() => {
+                    throw new Error("Unexpected property: 'splitWithTabId'.");
+                });
+                dispatch({action: 'openSplitView', url: 'https://dest/'}, senderFor(12));
+                expect(bannered(chrome)).toEqual([expect.stringContaining('splitWithTabId')]);
+            });
+
+            it('does nothing for a sender with no tab to split with', () => {
+                const {chrome, dispatch} = withSplitView();
+                // Nothing to split against, and no page to put a banner in either.
+                dispatch({action: 'openSplitView', url: 'https://dest/'}, {});
+                expect(chrome.tabs.create).not.toHaveBeenCalled();
+                expect(bannered(chrome)).toEqual([]);
+            });
+
+            it('reports support with a full settings request', () => {
+                const {dispatch} = withSplitView();
+                const {sendResponse} = dispatch({action: 'getSettings', needResponse: true}, senderFor(12));
+                expect(sendResponse.mock.calls[0][0].settings.isSplitViewAvailable).toBe(true);
+            });
+
+            it('reports the absence of support the same way', () => {
+                // A content script cannot see chrome.tabs, so this is the only way a
+                // page learns whether the `sf` mapping should exist at all.
+                const {dispatch} = bootstrap();
+                const {sendResponse} = dispatch({action: 'getSettings', needResponse: true}, senderFor(12));
+                expect(sendResponse.mock.calls[0][0].settings.isSplitViewAvailable).toBe(false);
+            });
+
+            /*
+             * Alt-Enter on a tab result: an OPEN tab joins the sender's in a split.
+             * tabs.createSplit only takes adjacent tabs in one window with the same
+             * pinned state and group, neither already split, so the tab is brought
+             * there first.
+             */
+            describe('with an open tab', () => {
+                const tab = (id, props) => ({id, index: 0, windowId: 1, pinned: false, groupId: -1, splitViewId: -1, ...props});
+                // The sender's tab is 12; `others` are the tabs it may be split with.
+                const withTabs = (base, ...others) => {
+                    const ctx = withSplitView();
+                    const tabs = [base, ...others];
+                    ctx.chrome.tabs.get = jest.fn((id, cb) => cb(tabs.find((t) => t.id === id)));
+                    ctx.chrome.tabs.unsplit = jest.fn((id, cb) => cb && cb());
+                    return ctx;
+                };
+                const split = async (dispatch, tabId, active = true) => {
+                    dispatch({action: 'splitWithTab', tabId, active}, senderFor(12));
+                    await flushPromises();
+                };
+
+                it('splits a neighbouring tab without moving it, then focuses it', async () => {
+                    const {chrome, dispatch} = withTabs(tab(12, {index: 1}), tab(13, {index: 2}));
+                    await split(dispatch, 13);
+                    expect(chrome.tabs.move).not.toHaveBeenCalled();
+                    expect(chrome.tabs.createSplit).toHaveBeenCalledWith([12, 13], expect.any(Function));
+                    expect(chrome.tabs.update).toHaveBeenCalledWith(13, {active: true}, expect.any(Function));
+                });
+
+                it('leaves the focus on the current tab when not active', async () => {
+                    const {chrome, dispatch} = withTabs(tab(12, {index: 1}), tab(13, {index: 2}));
+                    await split(dispatch, 13, false);
+                    expect(chrome.tabs.createSplit).toHaveBeenCalled();
+                    expect(chrome.tabs.update).not.toHaveBeenCalled();
+                });
+
+                it('moves a tab from further left to just right of the current one', async () => {
+                    // Moved tabs end up AT the index given, so the current tab's own.
+                    const {chrome, dispatch} = withTabs(tab(12, {index: 3}), tab(13, {index: 0}));
+                    await split(dispatch, 13);
+                    expect(chrome.tabs.move).toHaveBeenCalledWith(13, {windowId: 1, index: 3}, expect.any(Function));
+                });
+
+                it('moves a tab from further right to just right of the current one', async () => {
+                    const {chrome, dispatch} = withTabs(tab(12, {index: 1}), tab(13, {index: 5}));
+                    await split(dispatch, 13);
+                    expect(chrome.tabs.move).toHaveBeenCalledWith(13, {windowId: 1, index: 2}, expect.any(Function));
+                });
+
+                it('brings a tab over from another window', async () => {
+                    const {chrome, dispatch} = withTabs(tab(12, {index: 1}), tab(21, {index: 2, windowId: 2}));
+                    await split(dispatch, 21);
+                    expect(chrome.tabs.move).toHaveBeenCalledWith(21, {windowId: 1, index: 2}, expect.any(Function));
+                });
+
+                it('takes a tab out of its own split first', async () => {
+                    const {chrome, dispatch} = withTabs(tab(12, {index: 1}), tab(13, {index: 2, splitViewId: 4}));
+                    await split(dispatch, 13);
+                    expect(chrome.tabs.unsplit).toHaveBeenCalledWith(4, expect.any(Function));
+                    expect(chrome.tabs.createSplit).toHaveBeenCalled();
+                });
+
+                it('pins or unpins the tab like the current one', async () => {
+                    const {chrome, dispatch} = withTabs(tab(12, {index: 1}), tab(13, {index: 2, pinned: true}));
+                    await split(dispatch, 13);
+                    expect(chrome.tabs.update).toHaveBeenCalledWith(13, {pinned: false}, expect.any(Function));
+                });
+
+                it("puts the tab in the current one's group", async () => {
+                    const {chrome, dispatch} = withTabs(tab(12, {index: 1, groupId: 8}), tab(13, {index: 2}));
+                    await split(dispatch, 13);
+                    expect(chrome.tabs.group).toHaveBeenCalledWith({groupId: 8, tabIds: 13}, expect.any(Function));
+                });
+
+                it('takes the tab out of a group the current one is not in', async () => {
+                    const {chrome, dispatch} = withTabs(tab(12, {index: 1}), tab(13, {index: 2, groupId: 8}));
+                    await split(dispatch, 13);
+                    expect(chrome.tabs.ungroup).toHaveBeenCalledWith(13, expect.any(Function));
+                });
+
+                it('reports a refusal from the browser', async () => {
+                    const {chrome, dispatch} = withTabs(tab(12, {index: 1, splitViewId: 3}), tab(13, {index: 2}));
+                    chrome.tabs.createSplit.mockImplementation((ids, cb) => {
+                        chrome.runtime.lastError = {message: 'Tab is already in a split view.'};
+                        cb();
+                        chrome.runtime.lastError = undefined;
+                    });
+                    await split(dispatch, 13);
+                    expect(bannered(chrome)).toEqual([expect.stringContaining('already in a split view')]);
+                });
+
+                it('says so for the current tab itself', async () => {
+                    const {chrome, dispatch} = withTabs(tab(12, {index: 1}));
+                    await split(dispatch, 12);
+                    expect(chrome.tabs.createSplit).not.toHaveBeenCalled();
+                    expect(bannered(chrome)).toEqual([expect.stringContaining('already the current tab')]);
+                });
+
+                it('says so on a browser that cannot split tabs', async () => {
+                    const {chrome, dispatch} = bootstrap();
+                    dispatch({action: 'splitWithTab', tabId: 13, active: true}, senderFor(12));
+                    await flushPromises();
+                    expect(bannered(chrome)).toEqual([expect.stringContaining('not supported')]);
+                });
+            });
         });
 
         /*
@@ -1894,20 +2529,57 @@ describe('start', () => {
     });
 
     describe('clipboard', () => {
-        it('writes text through the async clipboard API', () => {
-            const writeText = jest.fn();
+        it('writes text through the async clipboard API on Firefox/Chrome and reports success', async () => {
+            const writeText = jest.fn().mockResolvedValue();
             Object.defineProperty(global.navigator, 'clipboard', {value: {writeText}, configurable: true});
             const {dispatch} = bootstrap();
-            dispatch({action: 'writeClipboard', text: 'copied'}, senderFor(12));
+            const {sendResponse} = dispatch(
+                {action: 'writeClipboard', needResponse: true, text: 'copied'}, senderFor(12));
+            await flushPromises();
             expect(writeText).toHaveBeenCalledWith('copied');
+            expect(sendResponse).toHaveBeenCalledWith({});
+        });
+
+        it('reports the reason navigator.clipboard.writeText rejected', async () => {
+            const writeText = jest.fn().mockRejectedValue(new Error('document is not focused'));
+            Object.defineProperty(global.navigator, 'clipboard', {value: {writeText}, configurable: true});
+            const {dispatch} = bootstrap();
+            const {sendResponse} = dispatch(
+                {action: 'writeClipboard', needResponse: true, text: 'copied'}, senderFor(12));
+            await flushPromises();
+            expect(sendResponse).toHaveBeenCalledWith({error: 'document is not focused'});
         });
 
         it('reads through the native host on Safari', () => {
             const {chrome, dispatch} = bootstrap({browser: {name: 'Safari'}});
             const {sendResponse} = dispatch({action: 'readClipboard', needResponse: true}, senderFor(12));
             expect(chrome.runtime.sendNativeMessage).toHaveBeenCalledWith(
-                'application.id', {command: 'Clipboard.read'}, expect.any(Function));
+                'surfingkeys', {command: 'Clipboard.read'}, expect.any(Function));
             expect(sendResponse).toHaveBeenCalledWith({nativeReply: 'Clipboard.read'});
+        });
+
+        it('writes through the native host on Safari instead of navigator.clipboard', () => {
+            const writeText = jest.fn();
+            Object.defineProperty(global.navigator, 'clipboard', {value: {writeText}, configurable: true});
+            const {chrome, dispatch} = bootstrap({browser: {name: 'Safari'}});
+            const {sendResponse} = dispatch(
+                {action: 'writeClipboard', needResponse: true, text: 'copied'}, senderFor(12));
+            expect(chrome.runtime.sendNativeMessage).toHaveBeenCalledWith(
+                'surfingkeys', {command: 'Clipboard.write', text: 'copied'}, expect.any(Function));
+            expect(writeText).not.toHaveBeenCalled();
+            expect(sendResponse).toHaveBeenCalledWith({nativeReply: 'Clipboard.write'});
+        });
+
+        it('reports a Safari native app that cannot be reached', () => {
+            const {chrome, dispatch} = bootstrap({browser: {name: 'Safari'}});
+            chrome.runtime.sendNativeMessage = jest.fn((id, msg, cb) => {
+                chrome.runtime.lastError = {message: 'native host not found'};
+                cb(undefined);
+                chrome.runtime.lastError = undefined;
+            });
+            const {sendResponse} = dispatch(
+                {action: 'writeClipboard', needResponse: true, text: 'copied'}, senderFor(12));
+            expect(sendResponse).toHaveBeenCalledWith({error: 'native host not found'});
         });
     });
 
@@ -1951,10 +2623,27 @@ describe('start', () => {
         });
 
         it('advertises neovim support in the full settings payload', () => {
-            const nvimServer = {instance: Promise.resolve({})};
+            const nvimServer = {ready: true, instance: Promise.resolve({})};
             const {dispatch} = bootstrap({browser: {nvimServer}});
             const {sendResponse} = dispatch({action: 'getSettings', needResponse: true}, senderFor(12));
-            expect(sendResponse.mock.calls[0][0].settings.useNeovim).toBeTruthy();
+            // A boolean, not the promise: a content script receives a promise as a
+            // truthy empty object.
+            expect(sendResponse.mock.calls[0][0].settings.useNeovim).toBe(true);
+        });
+
+        it('reports no neovim support as false, not as absent', () => {
+            const {dispatch} = bootstrap();
+            const {sendResponse} = dispatch({action: 'getSettings', needResponse: true}, senderFor(12));
+            expect(sendResponse.mock.calls[0][0].settings.useNeovim).toBe(false);
+        });
+
+        it('withholds neovim support while the connection is still pending', () => {
+            // A pending connection may have no host behind it, so the doubt goes
+            // against neovim.
+            const nvimServer = {ready: false, instance: new Promise(() => {})};
+            const {dispatch} = bootstrap({browser: {nvimServer}});
+            const {sendResponse} = dispatch({action: 'getSettings', needResponse: true}, senderFor(12));
+            expect(sendResponse.mock.calls[0][0].settings.useNeovim).toBe(false);
         });
     });
 
@@ -2287,6 +2976,104 @@ describe('start', () => {
             expect(chrome.userScripts.register).toHaveBeenCalledWith(
                 [expect.objectContaining({js: [{code: snippetCode('api.map("a","b");')}]})],
                 expect.any(Function));
+        });
+    });
+
+    describe('channel scope', () => {
+        // The scope naming a document's DOM-event channels. A user script shares the
+        // document with the content script but not its JS world, so the background is
+        // the only way across -- and the only one, since page script cannot send an
+        // extension message and must never learn the scope.
+        const inDocument = (tabId, documentId, frameId = 0) => ({
+            ...senderFor(tabId), documentId, frameId,
+        });
+
+        // The content script in the frame being asked, answering (or not) the way
+        // chrome.tabs.sendMessage reports it.
+        const frameAnswers = (chrome, answer) => {
+            chrome.tabs.sendMessage.mockImplementation((tabId, message, options, cb) => {
+                const res = answer({tabId, message, options});
+                chrome.runtime.lastError = res && res.lastError;
+                cb(res && res.reply);
+                delete chrome.runtime.lastError;
+            });
+        };
+
+        const ask = (chrome, sender) => {
+            const sendResponse = jest.fn();
+            const kept = chrome.runtime.onUserScriptMessage.fire(
+                runtimeMessage('getChannelScope', {}, true), sender, sendResponse);
+            return {sendResponse, kept};
+        };
+
+        it('hands a user script the scope its own frame is using', () => {
+            const {chrome} = bootstrap();
+            frameAnswers(chrome, () => ({reply: {scope: 'abc123'}}));
+
+            const {sendResponse, kept} = ask(chrome, inDocument(12, 'd1'));
+            // The answer arrives from another frame, so the message channel has to
+            // stay open for it.
+            expect(kept).toEqual([true]);
+            expect(sendResponse).toHaveBeenCalledWith({scope: 'abc123'});
+        });
+
+        it('asks the sender document rather than its frame', () => {
+            const {chrome} = bootstrap();
+            const seen = [];
+            frameAnswers(chrome, ({tabId, message, options}) => {
+                seen.push({tabId, subject: message.subject, options});
+                return {reply: {scope: 'abc123'}};
+            });
+
+            ask(chrome, inDocument(12, 'd1', 3));
+            // A frame reuses its frameId across navigations, so mid-navigation the
+            // frameId can name the document that replaced the sender's.
+            expect(seen).toEqual([
+                {tabId: 12, subject: 'getChannelScope', options: {documentId: 'd1'}},
+            ]);
+        });
+
+        it('falls back to the frame when there is no document id', () => {
+            const {chrome} = bootstrap();
+            const seen = [];
+            frameAnswers(chrome, ({options}) => {
+                seen.push(options);
+                return {reply: {scope: 'abc123'}};
+            });
+
+            ask(chrome, {...senderFor(12), frameId: 3});
+            expect(seen).toEqual([{frameId: 3}]);
+        });
+
+        it('reports that nothing answered instead of inventing a scope', () => {
+            const {chrome} = bootstrap();
+            // Any scope but that document's own names channels nobody listens on, and
+            // a guessable one would open them to the page. The content script
+            // registers this handler at document_start, so a miss here is worth
+            // another ask and the caller retries.
+            frameAnswers(chrome, () => ({lastError: {message: 'no receiving end'}}));
+
+            const {sendResponse} = ask(chrome, inDocument(12, 'd1'));
+            expect(sendResponse).toHaveBeenCalledWith({error: 'no receiving end'});
+        });
+
+        it('reports an answer that carries no scope', () => {
+            const {chrome} = bootstrap();
+            frameAnswers(chrome, () => ({reply: {}}));
+
+            const {sendResponse} = ask(chrome, inDocument(12, 'd1'));
+            expect(sendResponse).toHaveBeenCalledWith({error: 'the frame did not answer'});
+        });
+
+        it('refuses a sender with no frame to ask, and says not to ask again', () => {
+            const {chrome} = bootstrap();
+            frameAnswers(chrome, () => ({reply: {scope: 'abc123'}}));
+
+            const {sendResponse} = ask(chrome, {});
+            // Marked terminal: no number of retries names a frame the sender never
+            // had, so the caller should spend its budget elsewhere.
+            expect(sendResponse).toHaveBeenCalledWith({error: 'no frame to ask', terminal: true});
+            expect(chrome.tabs.sendMessage).not.toHaveBeenCalled();
         });
     });
 
